@@ -271,7 +271,7 @@ fn has_vulkan_runtime() -> bool {
 
 fn compute_ngl_and_ctx(backend: &AcceleratorBackend, vram_mb: Option<u64>) -> (u32, u32) {
     match backend {
-        AcceleratorBackend::Cpu => (0, 2048),
+        AcceleratorBackend::Cpu => (0, 4096),
         AcceleratorBackend::Metal => match vram_mb {
             Some(mb) if mb <= 8_192 => {
                 println!(
@@ -282,16 +282,16 @@ fn compute_ngl_and_ctx(backend: &AcceleratorBackend, vram_mb: Option<u64>) -> (u
                 );
                 (99, 4096)
             }
-            Some(mb) if mb < 16_384 => (99, 4096),
-            Some(_) => (99, 8192),
-            None => (99, 4096),
+            Some(mb) if mb < 16_384 => (99, 8192),
+            Some(_) => (99, 16384),
+            None => (99, 8192),
         },
         _ => match vram_mb {
-            Some(mb) if mb >= 12_288 => (99, 8192),
-            Some(mb) if mb >= 7_168 => (99, 4096),
-            Some(mb) if mb >= 3_500 => (20, 2048),
-            Some(_) => (0, 2048),
-            None => (99, 4096),
+            Some(mb) if mb >= 12_288 => (99, 16384),
+            Some(mb) if mb >= 7_168 => (99, 8192),
+            Some(mb) if mb >= 3_500 => (20, 4096),
+            Some(_) => (0, 4096),
+            None => (99, 8192),
         },
     }
 }

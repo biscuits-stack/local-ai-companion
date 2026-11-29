@@ -80,6 +80,8 @@ pub struct ThemeTokens {
     // -------------------------------------------------------------------------
     /// Subdued sage green for active/listening microphone.
     pub status_live: Color32,
+    /// Muted warm amber for busy / loading / downloading indicators.
+    pub status_warn: Color32,
     /// Subdued terracotta red for muted state.
     pub status_muted: Color32,
 
@@ -136,6 +138,7 @@ impl ThemeTokens {
             text_on_light: Color32::from_rgb(18, 18, 21), // #121215
 
             status_live: Color32::from_rgb(82, 188, 122),
+            status_warn: Color32::from_rgb(218, 165, 68),
             status_muted: Color32::from_rgb(210, 85, 85),
 
             rounding_card: egui::Rounding::same(10.0),

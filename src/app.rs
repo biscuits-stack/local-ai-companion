@@ -1,9 +1,11 @@
+use std::path::{Path, PathBuf};
 use std::time::Instant;
-use eframe::egui::{self, Vec2};
+use eframe::egui::{self, Pos2, Rect, Vec2};
 
 use crate::backend::{BackendEvent, BackendHandle};
 use crate::chat::ChatWindow;
 use crate::companion::Companion;
+use crate::models::{self, DownloadableModel, InstalledModel};
 use crate::toolbar::Toolbar;
 use crate::types::{ChatMessage, CompanionEmotion, LlmStatus, MessageRole, Toast};
 use crate::window_helper::WindowHitTestManager;
@@ -16,6 +18,15 @@ pub struct DesktopCompanionApp {
     pub llm_status: LlmStatus,
     pub messages: Vec<ChatMessage>,
     pub is_chat_open: bool,
+    pub is_models_open: bool,
+    pub is_download_section_open: bool,
+    pub installed_models: Vec<InstalledModel>,
+    pub download_catalog: Vec<DownloadableModel>,
+    pub active_model_path: Option<PathBuf>,
+    pub active_model_name: String,
+    pub active_engine_label: String,
+    pub model_popover_rect: Option<Rect>,
+    pub last_tokens_per_sec: Option<f32>,
     pub is_mic_muted: bool,
     pub is_voice_muted: bool,
     pub is_always_on_top: bool,
@@ -49,6 +60,15 @@ impl DesktopCompanionApp {
             llm_status: LlmStatus::DetectingHardware,
             messages: initial_messages,
             is_chat_open: false,
+            is_models_open: false,
+            is_download_section_open: false,
+            installed_models: Vec::new(),
+            download_catalog: models::curated_download_catalog(),
+            active_model_path: None,
+            active_model_name: "Detecting model...".to_string(),
+            active_engine_label: "Auto-routing".to_string(),
+            model_popover_rect: None,
+            last_tokens_per_sec: None,
             is_mic_muted: true,
             is_voice_muted: false,
             is_always_on_top: true,
@@ -84,6 +104,423 @@ impl DesktopCompanionApp {
         self.companion.emotion = CompanionEmotion::Thinking;
         self.backend.send_message(text, force_screenshot);
     }
+
+    fn is_same_model_path(a: &Path, b: &Path) -> bool {
+        if a == b {
+            return true;
+        }
+        a.file_name()
+            .and_then(|n| n.to_str())
+            .zip(b.file_name().and_then(|n| n.to_str()))
+            .map(|(na, nb)| na.eq_ignore_ascii_case(nb))
+            .unwrap_or(false)
+    }
+
+    fn is_catalog_item_installed(&self, item: &DownloadableModel) -> bool {
+        let item_leaf = Path::new(&item.filename)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or(&item.filename);
+        self.installed_models.iter().any(|m| {
+            m.path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .map(|f| f.eq_ignore_ascii_case(item_leaf))
+                .unwrap_or(false)
+        })
+    }
+
+    fn draw_model_popover(&mut self, ctx: &egui::Context, toolbar_rect: Rect) -> Rect {
+        let t = crate::theme::tokens();
+        let screen = ctx.screen_rect();
+        let pop_w = 340.0_f32;
+        let inner_w = pop_w - 24.0;
+        let pos_x = (toolbar_rect.center().x - pop_w * 0.5)
+            .clamp(10.0, (screen.width() - pop_w - 10.0).max(10.0));
+
+        let open_above = toolbar_rect.min.y > 260.0;
+        let (anchor_pos, pivot) = if open_above {
+            (
+                Pos2::new(pos_x, (toolbar_rect.min.y - 8.0).max(10.0)),
+                egui::Align2::LEFT_BOTTOM,
+            )
+        } else {
+            (
+                Pos2::new(pos_x, (toolbar_rect.max.y + 8.0).min(screen.height() - 40.0)),
+                egui::Align2::LEFT_TOP,
+            )
+        };
+
+        let mut switch_target: Option<(PathBuf, String)> = None;
+        let mut download_target: Option<DownloadableModel> = None;
+        let mut refresh_clicked = false;
+        let mut close_clicked = false;
+
+        let area_resp = egui::Area::new(egui::Id::new("model_selector_popover"))
+            .fixed_pos(anchor_pos)
+            .pivot(pivot)
+            .order(egui::Order::Foreground)
+            .show(ctx, |ui| {
+                egui::Frame::none()
+                    .fill(t.bg_surface)
+                    .stroke(t.hairline_border)
+                    .rounding(t.rounding_card)
+                    .inner_margin(egui::Margin::same(12.0))
+                    .show(ui, |ui| {
+                        ui.set_width(inner_w);
+
+                        // Header: Active model title + Close button
+                        ui.horizontal(|ui| {
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(&self.active_model_name)
+                                        .color(t.text_primary)
+                                        .size(13.0)
+                                        .strong(),
+                                )
+                                .truncate(),
+                            );
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                let close_btn = egui::Button::new(
+                                    egui::RichText::new("✕")
+                                        .color(t.text_secondary)
+                                        .size(11.0),
+                                )
+                                .rounding(t.rounding_control);
+                                if ui.add(close_btn).on_hover_text("Close model picker").clicked() {
+                                    close_clicked = true;
+                                }
+                            });
+                        });
+
+                        ui.add_space(4.0);
+
+                        // Engine badge + live status dot & label
+                        ui.horizontal_wrapped(|ui| {
+                            egui::Frame::none()
+                                .fill(t.bg_surface_subtle)
+                                .rounding(t.rounding_badge)
+                                .inner_margin(egui::Margin::symmetric(6.0, 2.0))
+                                .show(ui, |ui| {
+                                    ui.label(
+                                        egui::RichText::new(&self.active_engine_label)
+                                            .color(t.accent)
+                                            .size(10.5)
+                                            .strong(),
+                                    );
+                                });
+
+                            let dot_color = match &self.llm_status {
+                                LlmStatus::Ready => t.status_live,
+                                LlmStatus::Error(_) => t.status_muted,
+                                _ => t.status_warn,
+                            };
+                            let (dot_rect, _) = ui.allocate_exact_size(Vec2::new(8.0, 14.0), egui::Sense::hover());
+                            ui.painter().circle_filled(dot_rect.center(), 3.0, dot_color);
+
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(self.llm_status.label())
+                                        .color(t.text_secondary)
+                                        .size(11.0),
+                                )
+                                .wrap_mode(egui::TextWrapMode::Wrap),
+                            );
+                        });
+
+                        ui.add_space(6.0);
+                        ui.separator();
+                        ui.add_space(6.0);
+
+                        // Installed Models header
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                egui::RichText::new("Installed Models")
+                                    .color(t.text_secondary)
+                                    .size(11.5)
+                                    .strong(),
+                            );
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                ui.label(
+                                    egui::RichText::new(format!("{}", self.installed_models.len()))
+                                        .color(t.text_muted)
+                                        .size(11.0),
+                                );
+                            });
+                        });
+                        ui.add_space(4.0);
+
+                        if self.installed_models.is_empty() {
+                            ui.label(
+                                egui::RichText::new("No local models found in runtime/models/ yet.")
+                                    .color(t.text_muted)
+                                    .size(11.5)
+                                    .italics(),
+                            );
+                        } else {
+                            let is_busy = self.llm_status.is_busy();
+                            egui::ScrollArea::vertical()
+                                .id_salt("installed_models_scroll")
+                                .max_height(190.0)
+                                .auto_shrink([false, true])
+                                .show(ui, |ui| {
+                                    for model in &self.installed_models {
+                                        let is_active = self
+                                            .active_model_path
+                                            .as_ref()
+                                            .map(|p| Self::is_same_model_path(p, &model.path))
+                                            .unwrap_or(false);
+
+                                        let hover_id = ui.make_persistent_id(("inst_model_hover", &model.id));
+                                        let was_hovered = ui.data(|d| d.get_temp::<bool>(hover_id)).unwrap_or(false);
+
+                                        let fill = if is_active {
+                                            t.bg_active_control
+                                        } else if was_hovered && !is_busy {
+                                            t.bg_surface_hover
+                                        } else {
+                                            t.bg_surface_subtle
+                                        };
+                                        let stroke = if is_active {
+                                            t.border_active_control
+                                        } else {
+                                            egui::Stroke::NONE
+                                        };
+
+                                        let card_resp = egui::Frame::none()
+                                            .fill(fill)
+                                            .stroke(stroke)
+                                            .rounding(t.rounding_control)
+                                            .inner_margin(egui::Margin::symmetric(8.0, 6.0))
+                                            .show(ui, |ui| {
+                                                ui.set_width((inner_w - 18.0).max(180.0));
+                                                ui.horizontal(|ui| {
+                                                    let title_color = if is_active {
+                                                        t.text_active_control
+                                                    } else {
+                                                        t.text_primary
+                                                    };
+                                                    ui.add(
+                                                        egui::Label::new(
+                                                            egui::RichText::new(&model.display_name)
+                                                                .color(title_color)
+                                                                .size(12.0)
+                                                                .strong(),
+                                                        )
+                                                        .truncate(),
+                                                    );
+                                                    if is_active {
+                                                        ui.with_layout(
+                                                            egui::Layout::right_to_left(egui::Align::Center),
+                                                            |ui| {
+                                                                ui.label(
+                                                                    egui::RichText::new("✓")
+                                                                        .color(t.status_live)
+                                                                        .size(12.0)
+                                                                        .strong(),
+                                                                );
+                                                            },
+                                                        );
+                                                    }
+                                                });
+
+                                                ui.horizontal(|ui| {
+                                                    ui.label(
+                                                        egui::RichText::new(&model.quant_tag)
+                                                            .color(t.accent)
+                                                            .size(10.5),
+                                                    );
+                                                    ui.label(
+                                                        egui::RichText::new(format!(
+                                                            "· {}",
+                                                            models::format_bytes(model.size_bytes)
+                                                        ))
+                                                        .color(t.text_secondary)
+                                                        .size(10.5),
+                                                    );
+                                                    let cap_badge = if model.vision_supported {
+                                                        "· Vision"
+                                                    } else {
+                                                        "· Screen OCR"
+                                                    };
+                                                    ui.label(
+                                                        egui::RichText::new(cap_badge)
+                                                            .color(t.text_secondary)
+                                                            .size(10.5),
+                                                    );
+                                                });
+                                            });
+
+                                        let click_resp = ui.interact(
+                                            card_resp.response.rect,
+                                            ui.make_persistent_id(("inst_model_click", &model.id)),
+                                            egui::Sense::click(),
+                                        );
+                                        ui.data_mut(|d| d.insert_temp(hover_id, click_resp.hovered()));
+                                        if click_resp.hovered() && !is_active && !is_busy {
+                                            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                                        }
+                                        if click_resp.clicked() && !is_active && !is_busy {
+                                            switch_target = Some((
+                                                model.path.clone(),
+                                                model.display_name.clone(),
+                                            ));
+                                        }
+
+                                        ui.add_space(4.0);
+                                    }
+                                });
+                        }
+
+                        ui.add_space(4.0);
+                        ui.separator();
+                        ui.add_space(4.0);
+
+                        // Available to Download collapsible header
+                        ui.horizontal(|ui| {
+                            let arrow = if self.is_download_section_open { "▾" } else { "▸" };
+                            let toggle_btn = egui::Button::new(
+                                egui::RichText::new(format!("{arrow} Available to Download"))
+                                    .color(t.text_secondary)
+                                    .size(11.5)
+                                    .strong(),
+                            )
+                            .fill(t.bg_transparent)
+                            .rounding(t.rounding_control);
+
+                            if ui.add(toggle_btn).clicked() {
+                                self.is_download_section_open = !self.is_download_section_open;
+                            }
+
+                            if self.is_download_section_open {
+                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                    let refresh_btn = egui::Button::new(
+                                        egui::RichText::new("Refresh")
+                                            .color(t.text_secondary)
+                                            .size(10.5),
+                                    )
+                                    .rounding(t.rounding_badge);
+                                    if ui
+                                        .add(refresh_btn)
+                                        .on_hover_text("Query Hugging Face for latest quantizations")
+                                        .clicked()
+                                    {
+                                        refresh_clicked = true;
+                                    }
+                                });
+                            }
+                        });
+
+                        if self.is_download_section_open {
+                            ui.add_space(4.0);
+                            let downloadable: Vec<&DownloadableModel> = self
+                                .download_catalog
+                                .iter()
+                                .filter(|item| !self.is_catalog_item_installed(item))
+                                .collect();
+
+                            if downloadable.is_empty() {
+                                ui.label(
+                                    egui::RichText::new("All curated models are already installed.")
+                                        .color(t.text_muted)
+                                        .size(11.0)
+                                        .italics(),
+                                );
+                            } else {
+                                let is_busy = self.llm_status.is_busy();
+                                egui::ScrollArea::vertical()
+                                    .id_salt("download_models_scroll")
+                                    .max_height(180.0)
+                                    .auto_shrink([false, true])
+                                    .show(ui, |ui| {
+                                        for item in downloadable {
+                                            ui.push_id(&item.id, |ui| {
+                                                egui::Frame::none()
+                                                    .fill(t.bg_surface_subtle)
+                                                    .rounding(t.rounding_control)
+                                                    .inner_margin(egui::Margin::symmetric(8.0, 6.0))
+                                                    .show(ui, |ui| {
+                                                        ui.set_width((inner_w - 18.0).max(180.0));
+                                                        ui.horizontal(|ui| {
+                                                            ui.vertical(|ui| {
+                                                                ui.set_max_width((inner_w - 105.0).max(110.0));
+                                                                ui.add(
+                                                                    egui::Label::new(
+                                                                        egui::RichText::new(&item.display_name)
+                                                                            .color(t.text_primary)
+                                                                            .size(11.5)
+                                                                            .strong(),
+                                                                    )
+                                                                    .truncate(),
+                                                                );
+                                                                let vis = if item.vision_supported {
+                                                                    " · Vision"
+                                                                } else if item.vram_hint.contains("OCR") {
+                                                                    ""
+                                                                } else {
+                                                                    " · Screen OCR"
+                                                                };
+                                                                ui.label(
+                                                                    egui::RichText::new(format!(
+                                                                        "{} · {} · {}{}",
+                                                                        item.quant_tag, item.size_label, item.vram_hint, vis
+                                                                    ))
+                                                                    .color(t.text_secondary)
+                                                                    .size(10.0),
+                                                                );
+                                                            });
+
+                                                            ui.with_layout(
+                                                                egui::Layout::right_to_left(egui::Align::Center),
+                                                                |ui| {
+                                                                    let dl_btn = egui::Button::new(
+                                                                        egui::RichText::new("Download")
+                                                                            .color(t.text_active_control)
+                                                                            .size(11.0)
+                                                                            .strong(),
+                                                                    )
+                                                                    .fill(t.bg_active_control)
+                                                                    .stroke(t.border_active_control)
+                                                                    .rounding(t.rounding_badge);
+
+                                                                    if ui
+                                                                        .add_enabled(!is_busy, dl_btn)
+                                                                        .on_hover_text(format!("Download from {}", item.repo_id))
+                                                                        .clicked()
+                                                                    {
+                                                                        download_target = Some(item.clone());
+                                                                    }
+                                                                },
+                                                            );
+                                                        });
+                                                    });
+                                                ui.add_space(4.0);
+                                            });
+                                        }
+                                    });
+                            }
+                        }
+                    });
+            });
+
+        if close_clicked {
+            self.is_models_open = false;
+        }
+        if refresh_clicked {
+            self.backend.refresh_model_catalog();
+            self.show_toast("Refreshing Hugging Face catalog...".to_string(), 2.5);
+        }
+        if let Some((path, name)) = switch_target {
+            self.backend.switch_model(path);
+            self.show_toast(format!("Switching to {name}..."), 3.5);
+        }
+        if let Some(dl) = download_target {
+            self.show_toast(format!("Downloading {}...", dl.display_name), 4.0);
+            self.backend.download_and_switch_model(dl);
+        }
+
+        area_resp.response.rect
+    }
 }
 
 impl eframe::App for DesktopCompanionApp {
@@ -109,6 +546,7 @@ impl eframe::App for DesktopCompanionApp {
                 }
                 BackendEvent::LlmStatusChanged(status) => {
                     self.llm_status = status.clone();
+                    let label = self.active_model_name.clone();
                     match status {
                         LlmStatus::DetectingHardware => {
                             self.show_toast("Detecting GPU & compute backend...".to_string(), 2.5);
@@ -120,22 +558,42 @@ impl eframe::App for DesktopCompanionApp {
                             self.show_toast(format!("Model: {detail}"), 6.0);
                         }
                         LlmStatus::LoadingModel => {
-                            self.show_toast("Bonsai 27B: Loading model into VRAM...".to_string(), 4.0);
+                            self.show_toast(format!("{label}: Loading model into VRAM..."), 4.0);
                         }
                         LlmStatus::Ready => {
-                            self.show_toast("Bonsai 27B: Ready".to_string(), 3.0);
+                            self.show_toast(format!("{label}: Ready"), 3.0);
                         }
                         LlmStatus::Error(err) => {
-                            self.show_toast(format!("Bonsai Error: {err}"), 5.0);
+                            self.show_toast(format!("{label} Error: {err}"), 5.0);
                         }
                         LlmStatus::Starting => {
-                            self.show_toast("Starting Bonsai 27B server...".to_string(), 2.5);
+                            self.show_toast(format!("Starting {label}..."), 2.5);
                         }
                     }
                 }
-                BackendEvent::AssistantMessage { text, emotion } => {
+                BackendEvent::ModelsUpdated {
+                    installed,
+                    catalog,
+                    active_model_path,
+                    active_model_name,
+                    active_engine_label,
+                } => {
+                    self.installed_models = installed;
+                    self.download_catalog = catalog;
+                    self.active_model_path = active_model_path;
+                    self.active_model_name = active_model_name;
+                    self.active_engine_label = active_engine_label;
+                }
+                BackendEvent::AssistantMessage {
+                    text,
+                    emotion,
+                    tokens_per_sec,
+                } => {
                     self.companion.is_thinking = false;
                     self.companion.emotion = emotion;
+                    if let Some(tps) = tokens_per_sec {
+                        self.last_tokens_per_sec = Some(tps);
+                    }
                     self.companion.set_subtitle(text.clone(), current_time, 7.0);
 
                     self.messages.push(ChatMessage {
@@ -149,12 +607,25 @@ impl eframe::App for DesktopCompanionApp {
                 }
                 BackendEvent::AssistantState { phase, emotion } => {
                     self.companion.emotion = emotion;
-                    self.companion.is_thinking = phase == "thinking";
-                    if phase == "speaking" {
+                    self.companion.is_thinking =
+                        phase == "thinking" || phase == "scanning_screen";
+                    if phase == "scanning_screen" {
+                        self.show_toast("Scanning screen...".to_string(), 2.0);
+                    } else if phase == "speaking" {
                         self.companion.is_speaking = !self.is_voice_muted;
                     } else if phase == "idle" {
                         self.companion.is_speaking = false;
                     }
+                }
+                BackendEvent::UserVoiceMessage(text) => {
+                    self.messages.push(ChatMessage {
+                        id: format!("voice_{current_time}"),
+                        role: MessageRole::User,
+                        text,
+                        emotion: None,
+                        timestamp: "Voice".to_string(),
+                    });
+                    self.chat_window.should_scroll_to_bottom = true;
                 }
                 BackendEvent::Error(err) => {
                     self.show_toast(format!("⚠️ {err}"), 4.0);
@@ -191,6 +662,7 @@ impl eframe::App for DesktopCompanionApp {
                     &self.messages,
                     self.companion.is_thinking,
                     self.is_mic_muted,
+                    self.last_tokens_per_sec,
                     &mut on_send,
                     &mut on_toggle_mic,
                     &mut on_capture_screen,
@@ -213,12 +685,16 @@ impl eframe::App for DesktopCompanionApp {
             }
 
             // C. Draw Floating Pill Toolbar
-            let (actions, _toolbar_rect) = self.toolbar.draw(
+            let (actions, toolbar_rect) = self.toolbar.draw(
                 ui,
                 self.is_mic_muted,
                 self.is_voice_muted,
                 self.is_chat_open,
                 self.companion.is_roaming,
+                self.is_models_open,
+                &self.llm_status,
+                &self.active_model_name,
+                &self.active_engine_label,
                 self.is_always_on_top,
             );
 
@@ -254,6 +730,21 @@ impl eframe::App for DesktopCompanionApp {
             if actions.capture_screen {
                 self.show_toast("Capturing screen for AI companion...".to_string(), 3.0);
                 self.handle_send_message("What is on my screen right now?".to_string(), true);
+            }
+
+            if actions.toggle_models {
+                self.is_models_open = !self.is_models_open;
+                if self.is_models_open {
+                    self.backend.refresh_model_catalog();
+                }
+            }
+
+            // C2. Draw Floating Model Switcher Popover if open
+            if self.is_models_open {
+                let pop_rect = self.draw_model_popover(ctx, toolbar_rect);
+                self.model_popover_rect = Some(pop_rect);
+            } else {
+                self.model_popover_rect = None;
             }
 
             if actions.toggle_always_on_top {
@@ -309,7 +800,7 @@ impl eframe::App for DesktopCompanionApp {
         });
 
         // Update OS-level interactive hit regions so background is 100% click-through
-        let mut interactive_rects = Vec::with_capacity(5);
+        let mut interactive_rects = Vec::with_capacity(6);
         interactive_rects.push(self.companion.get_interactive_rect());
         if let Some(bubble_r) = self.companion.get_bubble_rect(screen_size.x) {
             interactive_rects.push(bubble_r);
@@ -317,6 +808,9 @@ impl eframe::App for DesktopCompanionApp {
         interactive_rects.push(self.toolbar.get_rect());
         if self.is_chat_open {
             interactive_rects.push(self.chat_window.get_rect());
+        }
+        if let Some(pop_rect) = self.model_popover_rect {
+            interactive_rects.push(pop_rect);
         }
         if self.toast.is_some() {
             let toast_w = 260.0;
@@ -329,6 +823,25 @@ impl eframe::App for DesktopCompanionApp {
         }
 
         let scale_factor = ctx.pixels_per_point();
+        let origin = ctx.input(|i| {
+            i.viewport()
+                .inner_rect
+                .map(|r| r.min)
+                .unwrap_or(egui::Pos2::ZERO)
+        });
+        let exclude_px: Vec<[i32; 4]> = interactive_rects
+            .iter()
+            .map(|r| {
+                [
+                    ((origin.x + r.min.x) * scale_factor).floor() as i32,
+                    ((origin.y + r.min.y) * scale_factor).floor() as i32,
+                    ((origin.x + r.max.x) * scale_factor).ceil() as i32,
+                    ((origin.y + r.max.y) * scale_factor).ceil() as i32,
+                ]
+            })
+            .collect();
+        crate::screen::set_overlay_exclude_rects(exclude_px);
+
         self.hit_test_mgr.update_interactive_regions(
             "AI Desktop Companion",
             &interactive_rects,

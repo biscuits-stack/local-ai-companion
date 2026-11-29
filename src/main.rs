@@ -1,9 +1,11 @@
 mod app;
+mod audio;
 mod backend;
 mod chat;
 mod companion;
 mod config;
 mod hardware;
+mod models;
 mod screen;
 mod theme;
 mod toolbar;

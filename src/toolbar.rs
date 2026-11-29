@@ -1,5 +1,6 @@
 use eframe::egui::{self, Pos2, Rect, Vec2};
 use crate::theme;
+use crate::types::LlmStatus;
 
 #[derive(Debug, Default)]
 pub struct ToolbarActions {
@@ -7,6 +8,7 @@ pub struct ToolbarActions {
     pub toggle_voice: bool,
     pub toggle_chat: bool,
     pub toggle_roam: bool,
+    pub toggle_models: bool,
     pub capture_screen: bool,
     pub toggle_always_on_top: bool,
     pub exit_app: bool,
@@ -44,6 +46,10 @@ impl Toolbar {
         is_voice_muted: bool,
         is_chat_open: bool,
         is_roaming: bool,
+        is_models_open: bool,
+        llm_status: &LlmStatus,
+        active_model_name: &str,
+        active_engine_label: &str,
         is_always_on_top: bool,
     ) -> (ToolbarActions, Rect) {
         let t = theme::tokens();
@@ -200,7 +206,49 @@ impl Toolbar {
                                 actions.capture_screen = true;
                             }
 
-                            // 6. Always-on-top Pin Button
+                            // 6. Model Switcher Button (with live status dot)
+                            let dot_color = match llm_status {
+                                LlmStatus::Ready => t.status_live,
+                                LlmStatus::Error(_) => t.status_muted,
+                                _ => t.status_warn,
+                            };
+                            let model_btn = if is_models_open {
+                                egui::Button::new(
+                                    egui::RichText::new("   Model")
+                                        .color(t.text_active_control)
+                                        .size(11.5)
+                                        .strong(),
+                                )
+                                .fill(t.bg_active_control)
+                                .stroke(t.border_active_control)
+                                .rounding(t.rounding_control)
+                            } else {
+                                egui::Button::new(
+                                    egui::RichText::new("   Model")
+                                        .color(t.text_primary)
+                                        .size(11.5)
+                                        .strong(),
+                                )
+                                .rounding(t.rounding_control)
+                            };
+
+                            let model_resp = ui.add(model_btn);
+                            ui.painter().circle_filled(
+                                Pos2::new(model_resp.rect.min.x + 11.0, model_resp.rect.center().y),
+                                3.0,
+                                dot_color,
+                            );
+                            if model_resp
+                                .on_hover_text(format!(
+                                    "{active_model_name}\n{active_engine_label}\n{}",
+                                    llm_status.label()
+                                ))
+                                .clicked()
+                            {
+                                actions.toggle_models = true;
+                            }
+
+                            // 7. Always-on-top Pin Button
                             let pin_color = if is_always_on_top {
                                 t.accent
                             } else {

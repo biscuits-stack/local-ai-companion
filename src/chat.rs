@@ -49,6 +49,7 @@ impl ChatWindow {
         messages: &[ChatMessage],
         is_thinking: bool,
         is_mic_muted: bool,
+        tokens_per_sec: Option<f32>,
         on_send: &mut Option<String>,
         on_toggle_mic: &mut bool,
         on_capture_screen: &mut bool,
@@ -75,8 +76,29 @@ impl ChatWindow {
                     ui.horizontal(|ui| {
                         ui.add_space(4.0);
 
+                        // Upper-left tokens/sec badge
+                        let (tps_text, tps_color) = if let Some(tps) = tokens_per_sec {
+                            (format!("{tps:.1} t/s"), t.accent)
+                        } else {
+                            ("--.- t/s".to_string(), t.text_muted)
+                        };
+                        let speed_resp = egui::Frame::none()
+                            .fill(t.bg_surface_subtle)
+                            .stroke(t.hairline_subtle)
+                            .rounding(t.rounding_badge)
+                            .inner_margin(egui::Margin::symmetric(6.0, 2.0))
+                            .show(ui, |ui| {
+                                ui.label(
+                                    egui::RichText::new(tps_text)
+                                        .font(egui::FontId::monospace(10.5))
+                                        .color(tps_color),
+                                );
+                            })
+                            .response;
+                        speed_resp.on_hover_text("Last response generation speed (tokens/sec)");
+
                         // Drag region title
-                        let title_w = (self.size.x - 120.0).max(100.0);
+                        let title_w = (ui.available_width() - 74.0).max(60.0);
                         let title_rect = Rect::from_min_size(ui.cursor().min, Vec2::new(title_w, 24.0));
                         let drag_resp = ui.allocate_rect(title_rect, egui::Sense::drag());
 
@@ -152,9 +174,18 @@ impl ChatWindow {
                     ui.add_space(4.0);
 
                     // B. SCROLLABLE MESSAGES AREA
-                    let scroll_height = (self.size.y - 110.0).max(140.0);
                     let available_w = (self.size.x - t.window_margin.sum().x).max(200.0);
                     let max_bubble_w = (available_w - 28.0).max(160.0);
+                    let approx_chars_per_line = ((available_w - 165.0) / 7.2).max(16.0) as usize;
+                    let wrapped_lines: usize = self
+                        .input_text
+                        .split('\n')
+                        .map(|line| (line.chars().count() / approx_chars_per_line) + 1)
+                        .sum::<usize>()
+                        .clamp(1, 3);
+                    let max_input_h = 61.0_f32;
+                    let input_est_h = (wrapped_lines as f32 * 17.0 + 10.0).clamp(27.0, max_input_h);
+                    let scroll_height = (self.size.y - 88.0 - input_est_h).max(120.0);
 
                     egui::ScrollArea::vertical()
                         .max_height(scroll_height)
@@ -306,16 +337,43 @@ impl ChatWindow {
                             *on_toggle_mic = true;
                         }
 
-                        // 3. Text Input Box
-                        let input_w = (self.size.x - 165.0).max(120.0);
-                        let text_edit = egui::TextEdit::singleline(&mut self.input_text)
-                            .hint_text("Type a message...")
-                            .text_color(t.text_primary)
-                            .desired_width(input_w);
+                        // 3. Auto-Growing Multiline Text Input Box (up to 3 lines, then scrollable; Enter = Send, Shift+Enter = Newline)
+                        let send_w = 48.0_f32;
+                        let gap = t.item_spacing.x;
+                        let input_w = (ui.max_rect().max.x - ui.cursor().min.x - send_w - gap - 4.0).max(90.0);
+                        let input_id = ui.make_persistent_id("chat_input_box");
+                        let has_focus = ui.memory(|m| m.has_focus(input_id));
+                        let enter_pressed = has_focus
+                            && ui.input_mut(|i| {
+                                !i.modifiers.shift
+                                    && i.consume_key(egui::Modifiers::NONE, egui::Key::Enter)
+                            });
 
-                        let text_resp = ui.add(text_edit);
+                        let text_resp = ui
+                            .vertical(|ui| {
+                                ui.set_min_width(input_w);
+                                ui.set_max_width(input_w);
+                                egui::ScrollArea::vertical()
+                                    .id_salt("chat_input_scroll")
+                                    .max_width(input_w)
+                                    .max_height(max_input_h)
+                                    .auto_shrink([false, true])
+                                    .show(ui, |ui| {
+                                        let inner_w = (input_w - 12.0).max(60.0);
+                                        ui.set_max_width(inner_w);
+                                        let text_edit = egui::TextEdit::multiline(&mut self.input_text)
+                                            .id(input_id)
+                                            .hint_text("Type a message... (Shift+Enter for newline)")
+                                            .text_color(t.text_primary)
+                                            .desired_rows(1)
+                                            .desired_width((input_w - 14.0).max(60.0));
+                                        ui.add(text_edit)
+                                    })
+                                    .inner
+                            })
+                            .inner;
 
-                        // 4. Send Button
+                        // 4. Stationary Send Button
                         let send_btn = egui::Button::new(
                             egui::RichText::new("Send")
                                 .color(t.text_active_control)
@@ -326,8 +384,7 @@ impl ChatWindow {
                         .stroke(t.border_active_control)
                         .rounding(t.rounding_control);
 
-                        let enter_pressed = text_resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                        let send_clicked = ui.add(send_btn).clicked();
+                        let send_clicked = ui.add_sized(Vec2::new(send_w, 26.0), send_btn).clicked();
 
                         if (enter_pressed || send_clicked) && !self.input_text.trim().is_empty() {
                             let to_send = self.input_text.trim().to_string();

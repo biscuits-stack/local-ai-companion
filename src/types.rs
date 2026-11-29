@@ -18,7 +18,7 @@ impl CompanionEmotion {
         let low = tag.to_lowercase();
         if low.contains("happy") || low.contains("smile") || low.contains("laugh") || low.contains("clap") {
             CompanionEmotion::Happy
-        } else if low.contains("attentive") || low.contains("listen") || low.contains("nod") {
+        } else if low.contains("attentive") || low.contains("listen") || low.contains("nod") || low.contains("curious") {
             CompanionEmotion::Attentive
         } else if low.contains("vibing") || low.contains("hum") || low.contains("chill") {
             CompanionEmotion::Vibing
@@ -119,10 +119,21 @@ impl LlmStatus {
             LlmStatus::DetectingHardware => "Detecting GPU & backend...".to_string(),
             LlmStatus::DownloadingRuntime(detail) => format!("Downloading runtime: {detail}"),
             LlmStatus::DownloadingModel(detail) => format!("Downloading model: {detail}"),
-            LlmStatus::Starting => "Bonsai 27B: Starting...".to_string(),
-            LlmStatus::LoadingModel => "Bonsai 27B: Loading model into VRAM...".to_string(),
-            LlmStatus::Ready => "Bonsai 27B: Ready".to_string(),
-            LlmStatus::Error(err) => format!("Bonsai 27B Error: {err}"),
+            LlmStatus::Starting => "Starting inference server...".to_string(),
+            LlmStatus::LoadingModel => "Loading model into VRAM...".to_string(),
+            LlmStatus::Ready => "Model Ready".to_string(),
+            LlmStatus::Error(err) => format!("Engine Error: {err}"),
         }
+    }
+
+    pub fn is_busy(&self) -> bool {
+        matches!(
+            self,
+            LlmStatus::DetectingHardware
+                | LlmStatus::DownloadingRuntime(_)
+                | LlmStatus::DownloadingModel(_)
+                | LlmStatus::Starting
+                | LlmStatus::LoadingModel
+        )
     }
 }
