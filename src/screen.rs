@@ -1,12 +1,12 @@
+use image::{ImageBuffer, Rgb};
 use std::fs::File;
 use std::io::{BufWriter, Cursor, Write};
+#[cfg(target_os = "windows")]
+use std::os::windows::process::CommandExt;
 use std::path::Path;
 use std::process::Command;
 use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
-#[cfg(target_os = "windows")]
-use std::os::windows::process::CommandExt;
-use image::{ImageBuffer, Rgb};
 
 #[cfg(target_os = "windows")]
 use windows_sys::Win32::{
@@ -64,7 +64,10 @@ fn encode_rgb_to_jpeg_base64(img: &ImageBuffer<Rgb<u8>, Vec<u8>>) -> Result<Stri
     // Scale down to max 1024x768 to keep prompt snappy and vision fast
     let (thumb_w, thumb_h) = if width > 1024 || height > 768 {
         let ratio = (1024.0 / width as f32).min(768.0 / height as f32);
-        ((width as f32 * ratio) as u32, (height as f32 * ratio) as u32)
+        (
+            (width as f32 * ratio) as u32,
+            (height as f32 * ratio) as u32,
+        )
     } else {
         (width, height)
     };
@@ -144,15 +147,7 @@ fn capture_screen_rgb() -> Result<ImageBuffer<Rgb<u8>, Vec<u8>>, String> {
 
         let old_obj = SelectObject(mem_dc, h_bitmap);
         let blt_res = BitBlt(
-            mem_dc,
-            0,
-            0,
-            width,
-            height,
-            h_dc,
-            origin_x,
-            origin_y,
-            SRCCOPY,
+            mem_dc, 0, 0, width, height, h_dc, origin_x, origin_y, SRCCOPY,
         );
 
         if blt_res == 0 {
@@ -194,8 +189,7 @@ fn capture_screen_rgb() -> Result<ImageBuffer<Rgb<u8>, Vec<u8>>, String> {
         }
 
         // Convert BGRA to RGB ImageBuffer
-        let mut img: ImageBuffer<Rgb<u8>, Vec<u8>> =
-            ImageBuffer::new(width as u32, height as u32);
+        let mut img: ImageBuffer<Rgb<u8>, Vec<u8>> = ImageBuffer::new(width as u32, height as u32);
 
         for y in 0..height as u32 {
             for x in 0..width as u32 {
@@ -229,8 +223,7 @@ fn capture_screen_rgb() -> Result<ImageBuffer<Rgb<u8>, Vec<u8>>, String> {
         return Err("Captured macOS screen image is empty".to_string());
     }
 
-    let mut img: ImageBuffer<Rgb<u8>, Vec<u8>> =
-        ImageBuffer::new(width as u32, height as u32);
+    let mut img: ImageBuffer<Rgb<u8>, Vec<u8>> = ImageBuffer::new(width as u32, height as u32);
 
     for y in 0..height {
         let row_offset = y * bytes_per_row;
@@ -269,22 +262,36 @@ fn write_rgb_bmp(img: &ImageBuffer<Rgb<u8>, Vec<u8>>, path: &Path) -> Result<(),
 
     // 14-byte BITMAPFILEHEADER
     w.write_all(b"BM").map_err(|e| e.to_string())?;
-    w.write_all(&file_size.to_le_bytes()).map_err(|e| e.to_string())?;
-    w.write_all(&0u32.to_le_bytes()).map_err(|e| e.to_string())?;
-    w.write_all(&54u32.to_le_bytes()).map_err(|e| e.to_string())?;
+    w.write_all(&file_size.to_le_bytes())
+        .map_err(|e| e.to_string())?;
+    w.write_all(&0u32.to_le_bytes())
+        .map_err(|e| e.to_string())?;
+    w.write_all(&54u32.to_le_bytes())
+        .map_err(|e| e.to_string())?;
 
     // 40-byte BITMAPINFOHEADER (negative height = top-down BGR)
-    w.write_all(&40u32.to_le_bytes()).map_err(|e| e.to_string())?;
-    w.write_all(&(width as i32).to_le_bytes()).map_err(|e| e.to_string())?;
-    w.write_all(&(-(height as i32)).to_le_bytes()).map_err(|e| e.to_string())?;
-    w.write_all(&1u16.to_le_bytes()).map_err(|e| e.to_string())?;
-    w.write_all(&24u16.to_le_bytes()).map_err(|e| e.to_string())?;
-    w.write_all(&0u32.to_le_bytes()).map_err(|e| e.to_string())?;
-    w.write_all(&pixel_size.to_le_bytes()).map_err(|e| e.to_string())?;
-    w.write_all(&0i32.to_le_bytes()).map_err(|e| e.to_string())?;
-    w.write_all(&0i32.to_le_bytes()).map_err(|e| e.to_string())?;
-    w.write_all(&0u32.to_le_bytes()).map_err(|e| e.to_string())?;
-    w.write_all(&0u32.to_le_bytes()).map_err(|e| e.to_string())?;
+    w.write_all(&40u32.to_le_bytes())
+        .map_err(|e| e.to_string())?;
+    w.write_all(&(width as i32).to_le_bytes())
+        .map_err(|e| e.to_string())?;
+    w.write_all(&(-(height as i32)).to_le_bytes())
+        .map_err(|e| e.to_string())?;
+    w.write_all(&1u16.to_le_bytes())
+        .map_err(|e| e.to_string())?;
+    w.write_all(&24u16.to_le_bytes())
+        .map_err(|e| e.to_string())?;
+    w.write_all(&0u32.to_le_bytes())
+        .map_err(|e| e.to_string())?;
+    w.write_all(&pixel_size.to_le_bytes())
+        .map_err(|e| e.to_string())?;
+    w.write_all(&0i32.to_le_bytes())
+        .map_err(|e| e.to_string())?;
+    w.write_all(&0i32.to_le_bytes())
+        .map_err(|e| e.to_string())?;
+    w.write_all(&0u32.to_le_bytes())
+        .map_err(|e| e.to_string())?;
+    w.write_all(&0u32.to_le_bytes())
+        .map_err(|e| e.to_string())?;
 
     let mut row_buf = Vec::with_capacity(row_stride);
     let pad = [0u8; 3];
@@ -302,7 +309,8 @@ fn write_rgb_bmp(img: &ImageBuffer<Rgb<u8>, Vec<u8>>, path: &Path) -> Result<(),
         w.write_all(&row_buf)
             .map_err(|e| format!("Failed writing BMP pixel data: {e}"))?;
     }
-    w.flush().map_err(|e| format!("Failed flushing BMP {:?}: {e}", path))
+    w.flush()
+        .map_err(|e| format!("Failed flushing BMP {:?}: {e}", path))
 }
 
 pub fn capture_screen_base64() -> Result<String, String> {
@@ -403,7 +411,10 @@ fn run_os_ocr(img_path: &Path) -> Result<String, String> {
 
 #[cfg(target_os = "macos")]
 fn run_os_ocr(img_path: &Path) -> Result<String, String> {
-    let escaped = img_path.to_string_lossy().replace('\\', "\\\\").replace('"', "\\\"");
+    let escaped = img_path
+        .to_string_lossy()
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"");
     let swift = format!(
         "import Vision\nimport AppKit\n\
          guard let img = NSImage(contentsOfFile: \"{escaped}\"), \

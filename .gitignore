@@ -1,0 +1,21 @@
+# Rust build outputs
+/target/
+
+# Local AI runtime binaries & models
+/runtime/
+*.gguf
+*.ggml
+*.onnx
+
+# Python virtual environments & caches
+.venv/
+__pycache__/
+*.pyc
+
+# Secrets, logs, databases, OS files
+.env
+.env.*
+*.log
+*.db
+*.db-*
+.DS_Store

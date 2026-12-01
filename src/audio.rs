@@ -54,7 +54,15 @@ impl AudioEngine {
             let stop_ref = stop_flag.clone();
             let ev_tx = event_tx.clone();
             thread::spawn(move || {
-                run_tts_worker(cfg_tts, tts_rx, talking_ref, mic_ref, muted_ref, stop_ref, ev_tx);
+                run_tts_worker(
+                    cfg_tts,
+                    tts_rx,
+                    talking_ref,
+                    mic_ref,
+                    muted_ref,
+                    stop_ref,
+                    ev_tx,
+                );
             });
         }
 
@@ -195,7 +203,10 @@ fn locate_kokoro_assets(cfg: &RuntimeConfig) -> Option<KokoroPaths> {
     }
 }
 
-fn ensure_kokoro_provisioned(cfg: &RuntimeConfig, event_tx: &Sender<BackendEvent>) -> Option<KokoroPaths> {
+fn ensure_kokoro_provisioned(
+    cfg: &RuntimeConfig,
+    event_tx: &Sender<BackendEvent>,
+) -> Option<KokoroPaths> {
     if let Some(paths) = locate_kokoro_assets(cfg) {
         return Some(paths);
     }
@@ -379,9 +390,7 @@ mod win_audio {
             };
 
             let mut handle: *mut c_void = ptr::null_mut();
-            let rc = unsafe {
-                waveInOpen(&mut handle, WAVE_MAPPER, &fmt, 0, 0, CALLBACK_NULL)
-            };
+            let rc = unsafe { waveInOpen(&mut handle, WAVE_MAPPER, &fmt, 0, 0, CALLBACK_NULL) };
             if rc != 0 || handle.is_null() {
                 return Err(format!("waveInOpen failed (code {rc})"));
             }
@@ -436,7 +445,11 @@ mod win_audio {
             })
         }
 
-        pub fn next_chunk(&mut self, mic_active: &AtomicBool, stop_flag: &AtomicBool) -> Option<Vec<i16>> {
+        pub fn next_chunk(
+            &mut self,
+            mic_active: &AtomicBool,
+            stop_flag: &AtomicBool,
+        ) -> Option<Vec<i16>> {
             let idx = self.next_idx;
             let hdr_ptr: *mut WaveHdr = &mut self.hdrs[idx];
 
@@ -512,6 +525,31 @@ fn play_wav_file(path: &Path) -> bool {
     }
 }
 
+fn is_primarily_vietnamese(text: &str) -> bool {
+    const VI_CHARS: &[char] = &[
+        'ă', 'â', 'đ', 'ê', 'ô', 'ơ', 'ư', 'ạ', 'ả', 'ấ', 'ầ', 'ẩ', 'ẫ', 'ậ', 'ắ', 'ằ', 'ẳ', 'ẵ',
+        'ặ', 'ẹ', 'ẻ', 'ẽ', 'ế', 'ề', 'ể', 'ễ', 'ệ', 'ỉ', 'ị', 'ọ', 'ỏ', 'ố', 'ồ', 'ổ', 'ỗ', 'ộ',
+        'ớ', 'ờ', 'ở', 'ỡ', 'ợ', 'ụ', 'ủ', 'ứ', 'ừ', 'ử', 'ữ', 'ự', 'ỳ', 'ỷ', 'ỹ', 'ỵ',
+    ];
+    let mut total_words = 0usize;
+    let mut vi_words = 0usize;
+    for token in text.split_whitespace() {
+        if !token.chars().any(|c| c.is_alphabetic()) {
+            continue;
+        }
+        total_words += 1;
+        if token
+            .chars()
+            .flat_map(|c| c.to_lowercase())
+            .any(|c| VI_CHARS.contains(&c))
+        {
+            vi_words += 1;
+        }
+    }
+    (total_words > 0 && total_words <= 4 && vi_words >= 1)
+        || (vi_words >= 2 && vi_words * 5 >= total_words)
+}
+
 fn speak_with_os_native(text: &str) {
     #[cfg(windows)]
     {
@@ -529,7 +567,19 @@ fn speak_with_os_native(text: &str) {
 
     #[cfg(target_os = "macos")]
     {
-        let _ = Command::new("/usr/bin/say").arg(text).status();
+        let voice = if is_primarily_vietnamese(text) {
+            "Linh"
+        } else {
+            "Samantha"
+        };
+        let ok = Command::new("/usr/bin/say")
+            .args(["-v", voice, text])
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if !ok {
+            let _ = Command::new("/usr/bin/say").arg(text).status();
+        }
     }
 
     #[cfg(not(any(windows, target_os = "macos")))]
@@ -564,7 +614,8 @@ fn run_tts_worker(
             continue;
         }
 
-        if kokoro.is_none() && !kokoro_attempted {
+        let is_vi = is_primarily_vietnamese(&spoken);
+        if !is_vi && kokoro.is_none() && !kokoro_attempted {
             kokoro_attempted = true;
             kokoro = ensure_kokoro_provisioned(&cfg, &event_tx);
         }
@@ -581,28 +632,30 @@ fn run_tts_worker(
         });
 
         let mut synthesized = false;
-        if let Some(ref k) = kokoro {
-            let _ = fs::create_dir_all(&cfg.cache_dir);
-            let out_wav = cfg.cache_dir.join("tts_out.wav");
-            let mut cmd = Command::new(&k.tts_bin);
-            cmd.arg(format!("--kokoro-model={}", k.model_onnx.display()))
-                .arg(format!("--kokoro-voices={}", k.voices_bin.display()))
-                .arg(format!("--kokoro-tokens={}", k.tokens_txt.display()))
-                .arg(format!("--kokoro-data-dir={}", k.data_dir.display()))
-                .arg(format!("--output-filename={}", out_wav.display()))
-                .arg(&spoken);
-            if let Some(parent) = k.tts_bin.parent() {
-                cmd.current_dir(parent);
-                if let Ok(cur_path) = std::env::var("PATH") {
-                    let sep = if cfg!(windows) { ";" } else { ":" };
-                    cmd.env("PATH", format!("{}{}{}", parent.display(), sep, cur_path));
+        if !is_vi {
+            if let Some(ref k) = kokoro {
+                let _ = fs::create_dir_all(&cfg.cache_dir);
+                let out_wav = cfg.cache_dir.join("tts_out.wav");
+                let mut cmd = Command::new(&k.tts_bin);
+                cmd.arg(format!("--kokoro-model={}", k.model_onnx.display()))
+                    .arg(format!("--kokoro-voices={}", k.voices_bin.display()))
+                    .arg(format!("--kokoro-tokens={}", k.tokens_txt.display()))
+                    .arg(format!("--kokoro-data-dir={}", k.data_dir.display()))
+                    .arg(format!("--output-filename={}", out_wav.display()))
+                    .arg(&spoken);
+                if let Some(parent) = k.tts_bin.parent() {
+                    cmd.current_dir(parent);
+                    if let Ok(cur_path) = std::env::var("PATH") {
+                        let sep = if cfg!(windows) { ";" } else { ":" };
+                        cmd.env("PATH", format!("{}{}{}", parent.display(), sep, cur_path));
+                    }
                 }
-            }
-            #[cfg(windows)]
-            cmd.creation_flags(CREATE_NO_WINDOW);
+                #[cfg(windows)]
+                cmd.creation_flags(CREATE_NO_WINDOW);
 
-            if cmd.status().map(|s| s.success()).unwrap_or(false) && out_wav.exists() {
-                synthesized = play_wav_file(&out_wav);
+                if cmd.status().map(|s| s.success()).unwrap_or(false) && out_wav.exists() {
+                    synthesized = play_wav_file(&out_wav);
+                }
             }
         }
 
@@ -623,19 +676,47 @@ fn run_tts_worker(
     }
 }
 
-fn locate_whisper_assets(cfg: &RuntimeConfig) -> Option<(PathBuf, PathBuf)> {
-    let audio_dir = cfg.bin_dir.join("audio").join("whisper");
+fn find_whisper_binary(audio_dir: &Path) -> Option<PathBuf> {
     let exe_name = if cfg!(windows) {
         "whisper-cli.exe"
     } else {
         "whisper-cli"
     };
-    let bin = find_file_recursive(&audio_dir, exe_name)
+    if let Some(p) = find_file_recursive(audio_dir, exe_name)
         .or_else(|| find_on_path(exe_name))
-        .or_else(|| find_on_path("whisper-cpp"))?;
+        .or_else(|| find_on_path("whisper-cpp"))
+    {
+        return Some(p);
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        for cand in [
+            "/opt/homebrew/bin/whisper-cli",
+            "/usr/local/bin/whisper-cli",
+            "/opt/homebrew/bin/whisper-cpp",
+            "/usr/local/bin/whisper-cpp",
+        ] {
+            let p = PathBuf::from(cand);
+            if p.exists() {
+                return Some(p);
+            }
+        }
+    }
+
+    None
+}
+
+fn locate_whisper_assets(cfg: &RuntimeConfig) -> Option<(PathBuf, PathBuf)> {
+    let audio_dir = cfg.bin_dir.join("audio").join("whisper");
+    let bin = find_whisper_binary(&audio_dir)?;
 
     let model = cfg.models_dir.join("whisper").join("ggml-base.en.bin");
-    if model.exists() && fs::metadata(&model).map(|m| m.len() > 1_048_576).unwrap_or(false) {
+    if model.exists()
+        && fs::metadata(&model)
+            .map(|m| m.len() > 1_048_576)
+            .unwrap_or(false)
+    {
         Some((bin, model))
     } else {
         None
@@ -652,16 +733,8 @@ fn ensure_whisper_provisioned(
 
     let dummy_status = Arc::new(std::sync::Mutex::new(LlmStatus::Ready));
     let whisper_dir = cfg.bin_dir.join("audio").join("whisper");
-    let exe_name = if cfg!(windows) {
-        "whisper-cli.exe"
-    } else {
-        "whisper-cli"
-    };
 
-    if find_file_recursive(&whisper_dir, exe_name).is_none()
-        && find_on_path(exe_name).is_none()
-        && find_on_path("whisper-cpp").is_none()
-    {
+    if find_whisper_binary(&whisper_dir).is_none() {
         let rel = http_get_json_resilient(
             "https://api.github.com/repos/ggml-org/whisper.cpp/releases/latest",
             20,
@@ -733,8 +806,9 @@ fn ensure_whisper_provisioned(
         event_tx,
     )?;
 
-    locate_whisper_assets(cfg)
-        .ok_or_else(|| "Whisper STT binary or ggml-base.en.bin missing after provisioning.".to_string())
+    locate_whisper_assets(cfg).ok_or_else(|| {
+        "Whisper STT binary or ggml-base.en.bin missing after provisioning.".to_string()
+    })
 }
 
 fn write_wav_pcm16_mono(path: &Path, samples: &[i16], sample_rate: u32) -> Result<(), String> {
@@ -788,11 +862,12 @@ fn clean_whisper_transcript(raw: &str) -> String {
 
 fn transcribe_wav(whisper_bin: &Path, model_path: &Path, wav_path: &Path) -> Option<String> {
     let mut cmd = Command::new(whisper_bin);
-    cmd.arg("-m")
-        .arg(model_path)
-        .arg("-f")
-        .arg(wav_path)
-        .args(["--no-timestamps", "-nt", "-l", "en"]);
+    cmd.arg("-m").arg(model_path).arg("-f").arg(wav_path).args([
+        "--no-timestamps",
+        "-nt",
+        "-l",
+        "en",
+    ]);
     if let Some(parent) = whisper_bin.parent() {
         cmd.current_dir(parent);
     }
@@ -884,7 +959,8 @@ fn capture_utterances_loop(
                             transcribe_wav(whisper_bin, whisper_model, &wav_path)
                         {
                             println!("[STT] User: {transcript}");
-                            let _ = event_tx.send(BackendEvent::UserVoiceMessage(transcript.clone()));
+                            let _ =
+                                event_tx.send(BackendEvent::UserVoiceMessage(transcript.clone()));
                             let _ = cmd_tx.send(BackendCommand::SendMessage {
                                 text: transcript,
                                 force_screenshot: false,
@@ -900,6 +976,49 @@ fn capture_utterances_loop(
     }
 }
 
+#[cfg(any(not(windows), test))]
+fn resample_mono_to_16k_i16(mono: &[f32], src_rate: u32) -> Vec<i16> {
+    const TARGET_RATE: u32 = 16_000;
+    if mono.is_empty() || src_rate == 0 {
+        return Vec::new();
+    }
+    if src_rate == TARGET_RATE {
+        return mono
+            .iter()
+            .map(|&s| (s.clamp(-1.0, 1.0) * 32767.0) as i16)
+            .collect();
+    }
+    let out_len = ((mono.len() as f64 * TARGET_RATE as f64) / src_rate as f64).round() as usize;
+    if out_len == 0 {
+        return Vec::new();
+    }
+    let step = src_rate as f64 / TARGET_RATE as f64;
+    let mut out = Vec::with_capacity(out_len);
+    for i in 0..out_len {
+        let pos = i as f64 * step;
+        let idx = (pos as usize).min(mono.len() - 1);
+        let next = (idx + 1).min(mono.len() - 1);
+        let frac = (pos - idx as f64) as f32;
+        let sample = mono[idx] + (mono[next] - mono[idx]) * frac;
+        out.push((sample.clamp(-1.0, 1.0) * 32767.0) as i16);
+    }
+    out
+}
+
+#[cfg(not(windows))]
+fn downmix_to_mono<T>(data: &[T], channels: usize, to_f32: impl Fn(T) -> f32) -> Vec<f32>
+where
+    T: Copy,
+{
+    let ch = channels.max(1);
+    let mut mono = Vec::with_capacity(data.len() / ch);
+    for frame in data.chunks(ch) {
+        let sum: f32 = frame.iter().map(|&s| to_f32(s)).sum();
+        mono.push(sum / frame.len() as f32);
+    }
+    mono
+}
+
 #[cfg(not(windows))]
 fn capture_utterances_loop(
     cfg: &RuntimeConfig,
@@ -911,56 +1030,111 @@ fn capture_utterances_loop(
     cmd_tx: &Sender<BackendCommand>,
     event_tx: &Sender<BackendEvent>,
 ) {
-    let wav_path = cfg.cache_dir.join("stt_utterance.wav");
-    while mic_active.load(Ordering::Relaxed) && !stop_flag.load(Ordering::Relaxed) {
-        if bot_is_talking.load(Ordering::Relaxed) {
-            thread::sleep(Duration::from_millis(100));
-            continue;
-        }
-        let rec_ok = if let Some(sox_rec) = find_on_path("rec") {
-            Command::new(sox_rec)
-                .args([
-                    "-q",
-                    "-r",
-                    "16000",
-                    "-c",
-                    "1",
-                    "-b",
-                    "16",
-                    wav_path.to_string_lossy().as_ref(),
-                    "silence",
-                    "1",
-                    "0.15",
-                    "1.5%",
-                    "1",
-                    "0.8",
-                    "1.5%",
-                ])
-                .status()
-                .map(|s| s.success())
-                .unwrap_or(false)
-        } else if let Some(arecord) = find_on_path("arecord") {
-            Command::new(arecord)
-                .args(["-q", "-f", "S16_LE", "-r", "16000", "-c", "1", "-d", "4"])
-                .arg(&wav_path)
-                .status()
-                .map(|s| s.success())
-                .unwrap_or(false)
-        } else {
-            let _ = event_tx.send(BackendEvent::Error(
-                "Microphone capture on Unix requires `rec` (sox) or `arecord` in PATH."
-                    .to_string(),
-            ));
-            mic_active.store(false, Ordering::SeqCst);
-            let _ = event_tx.send(BackendEvent::ServerStatus {
-                connected: true,
-                mic_active: false,
-                bot_is_talking: bot_is_talking.load(Ordering::Relaxed),
-            });
-            return;
-        };
+    use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+    use std::time::Instant;
 
-        if rec_ok && mic_active.load(Ordering::Relaxed) {
+    let fail_mic = |msg: String| {
+        let _ = event_tx.send(BackendEvent::Error(msg));
+        mic_active.store(false, Ordering::SeqCst);
+        let _ = event_tx.send(BackendEvent::ServerStatus {
+            connected: true,
+            mic_active: false,
+            bot_is_talking: bot_is_talking.load(Ordering::Relaxed),
+        });
+    };
+
+    let host = cpal::default_host();
+    let Some(device) = host.default_input_device() else {
+        fail_mic("No default input microphone device found.".to_string());
+        return;
+    };
+    let config = match device.default_input_config() {
+        Ok(c) => c,
+        Err(e) => {
+            fail_mic(format!("Failed reading microphone config: {e}"));
+            return;
+        }
+    };
+
+    let sample_rate = config.sample_rate().0;
+    let channels = config.channels() as usize;
+    let sample_format = config.sample_format();
+    let stream_cfg: cpal::StreamConfig = config.into();
+    let (chunk_tx, chunk_rx) = channel::<Vec<f32>>();
+
+    let err_fn = |err| eprintln!("[Audio][STT] Input stream error: {err}");
+    let stream = match sample_format {
+        cpal::SampleFormat::F32 => {
+            let tx = chunk_tx.clone();
+            device.build_input_stream(
+                &stream_cfg,
+                move |data: &[f32], _| {
+                    let _ = tx.send(downmix_to_mono(data, channels, |s| s));
+                },
+                err_fn,
+                None,
+            )
+        }
+        cpal::SampleFormat::I16 => {
+            let tx = chunk_tx.clone();
+            device.build_input_stream(
+                &stream_cfg,
+                move |data: &[i16], _| {
+                    let _ = tx.send(downmix_to_mono(data, channels, |s| s as f32 / 32768.0));
+                },
+                err_fn,
+                None,
+            )
+        }
+        cpal::SampleFormat::U16 => {
+            let tx = chunk_tx.clone();
+            device.build_input_stream(
+                &stream_cfg,
+                move |data: &[u16], _| {
+                    let _ = tx.send(downmix_to_mono(data, channels, |s| {
+                        (s as f32 - 32768.0) / 32768.0
+                    }));
+                },
+                err_fn,
+                None,
+            )
+        }
+        other => {
+            fail_mic(format!("Unsupported microphone sample format: {other:?}"));
+            return;
+        }
+    };
+
+    let stream = match stream {
+        Ok(s) => s,
+        Err(e) => {
+            fail_mic(format!("Failed opening microphone stream: {e}"));
+            return;
+        }
+    };
+
+    if let Err(e) = stream.play() {
+        fail_mic(format!("Failed starting microphone stream: {e}"));
+        return;
+    }
+
+    const VAD_RMS_THRESHOLD: f32 = 0.02;
+    const SILENCE_TIMEOUT: Duration = Duration::from_millis(900);
+    const MIN_SPEECH_DURATION: Duration = Duration::from_millis(400);
+    const MAX_SPEECH_DURATION: Duration = Duration::from_secs(15);
+
+    let mut speech_buf: Vec<f32> = Vec::new();
+    let mut in_speech = false;
+    let mut speech_start: Option<Instant> = None;
+    let mut last_voice_at: Option<Instant> = None;
+    let wav_path = cfg.cache_dir.join("stt_utterance.wav");
+
+    let flush_utterance = |buf: &mut Vec<f32>| {
+        let pcm16 = resample_mono_to_16k_i16(buf, sample_rate);
+        buf.clear();
+        if pcm16.len() >= (16_000 * 2 / 5)
+            && write_wav_pcm16_mono(&wav_path, &pcm16, 16_000).is_ok()
+        {
             if let Some(transcript) = transcribe_wav(whisper_bin, whisper_model, &wav_path) {
                 println!("[STT] User: {transcript}");
                 let _ = event_tx.send(BackendEvent::UserVoiceMessage(transcript.clone()));
@@ -970,7 +1144,94 @@ fn capture_utterances_loop(
                 });
             }
         }
+    };
+
+    while mic_active.load(Ordering::Relaxed) && !stop_flag.load(Ordering::Relaxed) {
+        if bot_is_talking.load(Ordering::Relaxed) {
+            speech_buf.clear();
+            in_speech = false;
+            speech_start = None;
+            last_voice_at = None;
+            while chunk_rx.try_recv().is_ok() {}
+            thread::sleep(Duration::from_millis(80));
+            continue;
+        }
+
+        match chunk_rx.recv_timeout(Duration::from_millis(100)) {
+            Ok(chunk) => {
+                if chunk.is_empty() {
+                    continue;
+                }
+                let sum_sq: f64 = chunk.iter().map(|&s| (s as f64) * (s as f64)).sum();
+                let rms = (sum_sq / chunk.len() as f64).sqrt() as f32;
+                let now = Instant::now();
+
+                if rms >= VAD_RMS_THRESHOLD {
+                    if !in_speech {
+                        in_speech = true;
+                        speech_start = Some(now);
+                        speech_buf.clear();
+                    }
+                    last_voice_at = Some(now);
+                    speech_buf.extend_from_slice(&chunk);
+                    if speech_start
+                        .map(|t| now.duration_since(t) >= MAX_SPEECH_DURATION)
+                        .unwrap_or(false)
+                    {
+                        flush_utterance(&mut speech_buf);
+                        in_speech = false;
+                        speech_start = None;
+                        last_voice_at = None;
+                    }
+                } else if in_speech {
+                    speech_buf.extend_from_slice(&chunk);
+                    let silence_elapsed = last_voice_at
+                        .map(|t| now.duration_since(t) >= SILENCE_TIMEOUT)
+                        .unwrap_or(false);
+                    let max_elapsed = speech_start
+                        .map(|t| now.duration_since(t) >= MAX_SPEECH_DURATION)
+                        .unwrap_or(false);
+                    if silence_elapsed || max_elapsed {
+                        let long_enough = speech_start
+                            .map(|t| now.duration_since(t) >= MIN_SPEECH_DURATION)
+                            .unwrap_or(false);
+                        if long_enough {
+                            flush_utterance(&mut speech_buf);
+                        } else {
+                            speech_buf.clear();
+                        }
+                        in_speech = false;
+                        speech_start = None;
+                        last_voice_at = None;
+                    }
+                }
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                if in_speech {
+                    let now = Instant::now();
+                    if last_voice_at
+                        .map(|t| now.duration_since(t) >= SILENCE_TIMEOUT)
+                        .unwrap_or(false)
+                    {
+                        let long_enough = speech_start
+                            .map(|t| now.duration_since(t) >= MIN_SPEECH_DURATION)
+                            .unwrap_or(false);
+                        if long_enough {
+                            flush_utterance(&mut speech_buf);
+                        } else {
+                            speech_buf.clear();
+                        }
+                        in_speech = false;
+                        speech_start = None;
+                        last_voice_at = None;
+                    }
+                }
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+        }
     }
+
+    drop(stream);
 }
 
 fn run_stt_worker(
@@ -993,7 +1254,9 @@ fn run_stt_worker(
             match ensure_whisper_provisioned(&cfg, &event_tx) {
                 Ok(pair) => whisper_assets = Some(pair),
                 Err(e) => {
-                    let _ = event_tx.send(BackendEvent::Error(format!("Whisper STT setup failed: {e}")));
+                    let _ = event_tx.send(BackendEvent::Error(format!(
+                        "Whisper STT setup failed: {e}"
+                    )));
                     mic_active.store(false, Ordering::SeqCst);
                     let _ = event_tx.send(BackendEvent::ServerStatus {
                         connected: true,
@@ -1017,5 +1280,30 @@ fn run_stt_worker(
                 &event_tx,
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn detects_vietnamese_diacritics_accurately() {
+        assert!(is_primarily_vietnamese("Xin chào, bạn khỏe không?"));
+        assert!(is_primarily_vietnamese("ĐÂY LÀ TIẾNG VIỆT"));
+        assert!(!is_primarily_vietnamese("Hello! How is your day going?"));
+        assert!(!is_primarily_vietnamese("def spinning_donut(): return 42"));
+        assert!(!is_primarily_vietnamese(
+            "On the left you have the Antigravity panel, and on the right is a Vietnamese panel titled \"Tải Về Toàn Bộ Source Code\" with a terminal running cargo."
+        ));
+    }
+
+    #[test]
+    fn resamples_48khz_mono_to_16khz_i16() {
+        let src: Vec<f32> = vec![0.5; 4800];
+        let out = resample_mono_to_16k_i16(&src, 48_000);
+        assert_eq!(out.len(), 1600);
+        assert!((out[0] - 16383).abs() <= 2);
+        assert!((out[out.len() - 1] - 16383).abs() <= 2);
     }
 }

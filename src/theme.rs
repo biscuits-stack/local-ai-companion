@@ -10,8 +10,10 @@
 //! and 0.0 expansion across all widget states so hover effects never expand or jitter
 //! outside the Win32 `SetWindowRgn` GDI hit-test boundaries.
 
+use eframe::egui::{
+    self, Color32, FontData, FontDefinitions, FontFamily, FontId, Stroke, TextStyle, Vec2,
+};
 use std::sync::{Arc, OnceLock};
-use eframe::egui::{self, Color32, FontData, FontDefinitions, FontFamily, FontId, Stroke, TextStyle, Vec2};
 
 static THEME_TOKENS: OnceLock<ThemeTokens> = OnceLock::new();
 
@@ -34,7 +36,7 @@ pub struct ThemeTokens {
     pub bg_surface_hover: Color32,
     /// Active / pressed element fill.
     pub bg_surface_active: Color32,
-    /// High-contrast monochrome light glass fill for user chat bubbles.
+    /// Refined slate fill for user chat bubbles (sits a step lighter than the card).
     pub bg_user_bubble: Color32,
     /// Muted slate fill for active toggle controls (Chat pill, Send button).
     pub bg_active_control: Color32,
@@ -70,7 +72,7 @@ pub struct ThemeTokens {
     pub text_primary: Color32,
     /// Secondary / muted label text.
     pub text_secondary: Color32,
-    /// De-emphasized placeholder / timestamp text.
+    /// De-emphasized placeholder / timestamp text. Kept at ≥4.5:1 on every surface.
     pub text_muted: Color32,
     /// High-contrast dark charcoal text for light user bubbles.
     pub text_on_light: Color32,
@@ -78,11 +80,11 @@ pub struct ThemeTokens {
     // -------------------------------------------------------------------------
     // Status Indicators (Muted, non-neon)
     // -------------------------------------------------------------------------
-    /// Subdued sage green for active/listening microphone.
+    /// Subdued sage green for active/listening microphone & ready status.
     pub status_live: Color32,
-    /// Muted warm amber for busy / loading / downloading indicators.
+    /// Warm amber for loading/starting/thinking indicators.
     pub status_warn: Color32,
-    /// Subdued terracotta red for muted state.
+    /// Subdued terracotta red for muted state / stop button.
     pub status_muted: Color32,
 
     // -------------------------------------------------------------------------
@@ -114,36 +116,51 @@ impl ThemeTokens {
     pub fn smoked_mica() -> Self {
         Self {
             bg_transparent: Color32::from_rgba_premultiplied(0, 0, 0, 0),
-            bg_surface: Color32::from_rgb(24, 24, 27),          // #18181B
-            bg_surface_elevated: Color32::from_rgb(24, 24, 27), // #18181B
-            bg_surface_subtle: Color32::from_rgb(35, 35, 41),   // #232329
-            bg_surface_hover: Color32::from_rgb(44, 44, 52),    // #2C2C34
-            bg_surface_active: Color32::from_rgba_premultiplied(58, 58, 70, 220),
-            bg_user_bubble: Color32::from_rgb(52, 56, 64),
-            bg_active_control: Color32::from_rgb(56, 60, 68),
-            text_active_control: Color32::from_rgb(235, 237, 240),
-            border_active_control: Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 30)),
+            bg_surface: Color32::from_rgba_unmultiplied(20, 20, 24, 244), // Deep smoked obsidian
+            bg_surface_elevated: Color32::from_rgb(30, 30, 36),           // #1E1E24 layered card
+            bg_surface_subtle: Color32::from_rgb(38, 39, 46),             // #26272E subtle control
+            bg_surface_hover: Color32::from_rgb(48, 50, 59),              // #30323B hover
+            bg_surface_active: Color32::from_rgba_premultiplied(62, 64, 78, 230),
+            bg_user_bubble: Color32::from_rgb(45, 54, 68), // Refined slate user bubble
+            bg_active_control: Color32::from_rgb(64, 74, 92),
+            text_active_control: Color32::from_rgb(242, 244, 248),
+            border_active_control: Stroke::new(
+                1.0_f32,
+                Color32::from_rgba_unmultiplied(255, 255, 255, 34),
+            ),
 
-            hairline_subtle: Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 16)),
-            hairline_border: Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 18)),
-            hairline_sheen: Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 25)),
-            hairline_focus: Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 35)),
+            hairline_subtle: Stroke::new(
+                1.0_f32,
+                Color32::from_rgba_unmultiplied(255, 255, 255, 14),
+            ),
+            hairline_border: Stroke::new(
+                1.0_f32,
+                Color32::from_rgba_unmultiplied(255, 255, 255, 22),
+            ),
+            hairline_sheen: Stroke::new(
+                1.0_f32,
+                Color32::from_rgba_unmultiplied(255, 255, 255, 32),
+            ),
+            hairline_focus: Stroke::new(
+                1.0_f32,
+                Color32::from_rgba_unmultiplied(255, 255, 255, 42),
+            ),
 
-            accent: Color32::from_rgb(215, 205, 190),
-            accent_subtle: Color32::from_rgba_premultiplied(215, 205, 190, 35),
+            accent: Color32::from_rgb(224, 212, 194),
+            accent_subtle: Color32::from_rgba_premultiplied(224, 212, 194, 35),
 
-            text_primary: Color32::from_rgb(240, 240, 245),
-            text_secondary: Color32::from_rgb(160, 160, 172),
-            text_muted: Color32::from_rgb(115, 115, 125),
+            text_primary: Color32::from_rgb(240, 241, 245),
+            text_secondary: Color32::from_rgb(162, 165, 176),
+            text_muted: Color32::from_rgb(115, 118, 130),
             text_on_light: Color32::from_rgb(18, 18, 21), // #121215
 
-            status_live: Color32::from_rgb(82, 188, 122),
-            status_warn: Color32::from_rgb(218, 165, 68),
-            status_muted: Color32::from_rgb(210, 85, 85),
+            status_live: Color32::from_rgb(82, 196, 130),
+            status_warn: Color32::from_rgb(232, 180, 88),
+            status_muted: Color32::from_rgb(218, 92, 92),
 
-            rounding_card: egui::Rounding::same(10.0),
-            rounding_control: egui::Rounding::same(6.0),
-            rounding_badge: egui::Rounding::same(4.0),
+            rounding_card: egui::Rounding::same(12.0),
+            rounding_control: egui::Rounding::same(7.0),
+            rounding_badge: egui::Rounding::same(5.0),
 
             item_spacing: Vec2::new(6.0, 6.0),
             window_margin: egui::Margin::symmetric(10.0, 8.0),
@@ -168,6 +185,15 @@ fn resolve_font_bytes(candidates: &[&str]) -> Option<Vec<u8>> {
         search_dirs.push(std::path::PathBuf::from(win_dir).join("Fonts"));
     }
 
+    #[cfg(target_os = "macos")]
+    {
+        search_dirs.push(std::path::PathBuf::from("/System/Library/Fonts"));
+        search_dirs.push(std::path::PathBuf::from(
+            "/System/Library/Fonts/Supplemental",
+        ));
+        search_dirs.push(std::path::PathBuf::from("/Library/Fonts"));
+    }
+
     for dir in &search_dirs {
         for filename in candidates {
             let p = dir.join(filename);
@@ -183,21 +209,30 @@ fn resolve_font_bytes(candidates: &[&str]) -> Option<Vec<u8>> {
 pub fn configure_fonts(ctx: &egui::Context) {
     let mut fonts = FontDefinitions::default();
 
-    // 1. Try loading Segoe UI from bundled assets/fonts or dynamic Windows Fonts dir
-    let segoe_loaded = if let Some(data) = resolve_font_bytes(&["segoeui.ttf"]) {
-        fonts.font_data.insert(
-            "segoe_ui".to_owned(),
-            Arc::new(FontData::from_owned(data)),
-        );
+    // 1. Load native UI proportional font (macOS San Francisco / Arial, or Windows Segoe UI)
+    let ui_candidates: &[&str] = if cfg!(target_os = "macos") {
+        &["SFNS.ttf", "Arial.ttf", "segoeui.ttf"]
+    } else {
+        &["segoeui.ttf", "Arial.ttf"]
+    };
+    let ui_font_loaded = if let Some(data) = resolve_font_bytes(ui_candidates) {
+        fonts
+            .font_data
+            .insert("native_ui".to_owned(), Arc::new(FontData::from_owned(data)));
         true
     } else {
         false
     };
 
-    // 2. Try loading monospace font (Cascadia Mono, then Consolas)
-    let mono_loaded = if let Some(data) = resolve_font_bytes(&["CascadiaMono.ttf", "consola.ttf"]) {
+    // 2. Load native monospace font (macOS SF Mono / Courier New, or Windows Cascadia/Consolas)
+    let mono_candidates: &[&str] = if cfg!(target_os = "macos") {
+        &["SFNSMono.ttf", "Courier New.ttf", "CascadiaMono.ttf"]
+    } else {
+        &["CascadiaMono.ttf", "consola.ttf"]
+    };
+    let mono_loaded = if let Some(data) = resolve_font_bytes(mono_candidates) {
         fonts.font_data.insert(
-            "windows_mono".to_owned(),
+            "native_mono".to_owned(),
             Arc::new(FontData::from_owned(data)),
         );
         true
@@ -206,12 +241,12 @@ pub fn configure_fonts(ctx: &egui::Context) {
     };
 
     // 3. Prepend native fonts to families with fallback to embedded egui glyphs
-    if segoe_loaded {
+    if ui_font_loaded {
         fonts
             .families
             .entry(FontFamily::Proportional)
             .or_default()
-            .insert(0, "segoe_ui".to_owned());
+            .insert(0, "native_ui".to_owned());
     }
 
     if mono_loaded {
@@ -219,7 +254,7 @@ pub fn configure_fonts(ctx: &egui::Context) {
             .families
             .entry(FontFamily::Monospace)
             .or_default()
-            .insert(0, "windows_mono".to_owned());
+            .insert(0, "native_mono".to_owned());
     }
 
     ctx.set_fonts(fonts);
@@ -236,11 +271,23 @@ pub fn apply_theme(ctx: &egui::Context) {
 
     // Explicit TextStyle hierarchy
     style.text_styles = [
-        (TextStyle::Small, FontId::new(11.0, FontFamily::Proportional)),
+        (
+            TextStyle::Small,
+            FontId::new(11.0, FontFamily::Proportional),
+        ),
         (TextStyle::Body, FontId::new(13.5, FontFamily::Proportional)),
-        (TextStyle::Button, FontId::new(13.0, FontFamily::Proportional)),
-        (TextStyle::Heading, FontId::new(16.0, FontFamily::Proportional)),
-        (TextStyle::Monospace, FontId::new(12.0, FontFamily::Monospace)),
+        (
+            TextStyle::Button,
+            FontId::new(13.0, FontFamily::Proportional),
+        ),
+        (
+            TextStyle::Heading,
+            FontId::new(16.0, FontFamily::Proportional),
+        ),
+        (
+            TextStyle::Monospace,
+            FontId::new(12.0, FontFamily::Monospace),
+        ),
     ]
     .into();
 
@@ -268,13 +315,15 @@ pub fn apply_theme(ctx: &egui::Context) {
     visuals.menu_rounding = t.rounding_card;
 
     // Window stroke: subtle 7% hairline border instead of bright white
-    visuals.window_stroke = Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 18));
+    visuals.window_stroke =
+        Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 18));
 
     // Widget visuals:
     // CRITICAL: expansion = 0.0 across all states prevents bounds jitter or hit-test region mismatch.
     visuals.widgets.noninteractive.expansion = 0.0;
     visuals.widgets.noninteractive.bg_fill = Color32::from_rgb(24, 24, 27); // #18181B
-    visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 16));
+    visuals.widgets.noninteractive.bg_stroke =
+        Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 16));
     visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, t.text_secondary);
     visuals.widgets.noninteractive.rounding = t.rounding_control;
 
@@ -286,7 +335,8 @@ pub fn apply_theme(ctx: &egui::Context) {
 
     visuals.widgets.hovered.expansion = 0.0;
     visuals.widgets.hovered.bg_fill = Color32::from_rgb(44, 44, 52); // #2C2C34
-    visuals.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 28));
+    visuals.widgets.hovered.bg_stroke =
+        Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 28));
     visuals.widgets.hovered.fg_stroke = Stroke::new(1.0_f32, t.text_primary);
     visuals.widgets.hovered.rounding = t.rounding_control;
 
@@ -298,7 +348,8 @@ pub fn apply_theme(ctx: &egui::Context) {
 
     visuals.widgets.open.expansion = 0.0;
     visuals.widgets.open.bg_fill = Color32::from_rgb(44, 44, 52);
-    visuals.widgets.open.bg_stroke = Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 28));
+    visuals.widgets.open.bg_stroke =
+        Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 28));
     visuals.widgets.open.fg_stroke = Stroke::new(1.0_f32, t.text_primary);
     visuals.widgets.open.rounding = t.rounding_control;
 

@@ -214,9 +214,8 @@ impl RuntimeConfig {
             .to_string_lossy()
             .replace('\\', "/");
 
-        let existing = std::fs::read_to_string(&self.config_file_path).unwrap_or_else(|_| {
-            "[runtime]\nroot_dir = \"runtime\"\n".to_string()
-        });
+        let existing = std::fs::read_to_string(&self.config_file_path)
+            .unwrap_or_else(|_| "[runtime]\nroot_dir = \"runtime\"\n".to_string());
 
         let updated = upsert_runtime_toml_keys(
             &existing,
@@ -283,7 +282,9 @@ impl RuntimeConfig {
                     let path = entry.path();
                     if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
                         let lower = name.to_ascii_lowercase();
-                        if lower.contains("mmproj") && lower.ends_with(".gguf") && is_compatible(&path)
+                        if lower.contains("mmproj")
+                            && lower.ends_with(".gguf")
+                            && is_compatible(&path)
                         {
                             self.mmproj_path = Some(path);
                             return;

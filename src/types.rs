@@ -16,15 +16,31 @@ pub enum CompanionEmotion {
 impl CompanionEmotion {
     pub fn from_tag(tag: &str) -> Self {
         let low = tag.to_lowercase();
-        if low.contains("happy") || low.contains("smile") || low.contains("laugh") || low.contains("clap") {
+        if low.contains("happy")
+            || low.contains("smile")
+            || low.contains("laugh")
+            || low.contains("clap")
+        {
             CompanionEmotion::Happy
-        } else if low.contains("attentive") || low.contains("listen") || low.contains("nod") || low.contains("curious") {
+        } else if low.contains("attentive")
+            || low.contains("listen")
+            || low.contains("nod")
+            || low.contains("curious")
+        {
             CompanionEmotion::Attentive
         } else if low.contains("vibing") || low.contains("hum") || low.contains("chill") {
             CompanionEmotion::Vibing
-        } else if low.contains("surprise") || low.contains("shock") || low.contains("gasp") || low.contains("pout") {
+        } else if low.contains("surprise")
+            || low.contains("shock")
+            || low.contains("gasp")
+            || low.contains("pout")
+        {
             CompanionEmotion::Surprise
-        } else if low.contains("guilty") || low.contains("shy") || low.contains("blush") || low.contains("nervous") {
+        } else if low.contains("guilty")
+            || low.contains("shy")
+            || low.contains("blush")
+            || low.contains("nervous")
+        {
             CompanionEmotion::Guilty
         } else if low.contains("sad") || low.contains("cry") || low.contains("sigh") {
             CompanionEmotion::Sad

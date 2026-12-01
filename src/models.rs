@@ -176,7 +176,11 @@ fn clean_display_name(raw: &str) -> String {
         .to_string()
 }
 
-fn scan_directory_level(dir: &Path, out: &mut Vec<InstalledModel>, subdirs_to_scan: &mut Vec<PathBuf>) {
+fn scan_directory_level(
+    dir: &Path,
+    out: &mut Vec<InstalledModel>,
+    subdirs_to_scan: &mut Vec<PathBuf>,
+) {
     let Ok(entries) = fs::read_dir(dir) else {
         return;
     };
@@ -209,13 +213,19 @@ fn scan_directory_level(dir: &Path, out: &mut Vec<InstalledModel>, subdirs_to_sc
         if low.ends_with(".gguf") {
             if low.contains("mmproj") {
                 mmproj_files.push(path);
-            } else if fs::metadata(&path).map(|m| m.len() > 1_048_576).unwrap_or(false) {
+            } else if fs::metadata(&path)
+                .map(|m| m.len() > 1_048_576)
+                .unwrap_or(false)
+            {
                 gguf_files.push(path);
             }
         } else if low.ends_with(".strata") {
             if low.contains("vision") {
                 strata_vision = Some(path);
-            } else if fs::metadata(&path).map(|m| m.len() > 1_048_576).unwrap_or(false) {
+            } else if fs::metadata(&path)
+                .map(|m| m.len() > 1_048_576)
+                .unwrap_or(false)
+            {
                 strata_packs.push(path);
             }
         }
@@ -247,7 +257,8 @@ fn scan_directory_level(dir: &Path, out: &mut Vec<InstalledModel>, subdirs_to_sc
             .and_then(|n| n.to_str())
             .unwrap_or("model.strata");
         let size_bytes = dir_size_bytes(&path);
-        let vision_supported = strata_vision.is_some() || fname.to_ascii_lowercase().contains("inkling");
+        let vision_supported =
+            strata_vision.is_some() || fname.to_ascii_lowercase().contains("inkling");
         out.push(InstalledModel {
             id: path.to_string_lossy().to_string(),
             display_name: clean_display_name(fname),
@@ -382,10 +393,11 @@ fn fetch_bonsai_8b_from_hf() -> DownloadableModel {
                 if !low.ends_with(".gguf") || low.contains("mmproj") {
                     continue;
                 }
-                let size = s
-                    .get("size")
-                    .and_then(|v| v.as_u64())
-                    .or_else(|| s.get("lfs").and_then(|l| l.get("size")).and_then(|v| v.as_u64()));
+                let size = s.get("size").and_then(|v| v.as_u64()).or_else(|| {
+                    s.get("lfs")
+                        .and_then(|l| l.get("size"))
+                        .and_then(|v| v.as_u64())
+                });
 
                 if low.contains("pq2_0") {
                     pq2_candidate = Some((fname.to_string(), size));
@@ -424,8 +436,7 @@ pub fn curated_download_catalog() -> Vec<DownloadableModel> {
     let mut list = vec![
         bonsai_8b_q2_preset(),
         DownloadableModel {
-            id: "prism-ml/Ternary-Bonsai-2.5-27B-GGUF/Ternary-Bonsai-2.5-27B-Q2_0.gguf"
-                .to_string(),
+            id: "prism-ml/Ternary-Bonsai-2.5-27B-GGUF/Ternary-Bonsai-2.5-27B-Q2_0.gguf".to_string(),
             display_name: "Ternary-Bonsai-2.5-27B-Q2_0".to_string(),
             repo_id: "prism-ml/Ternary-Bonsai-2.5-27B-GGUF".to_string(),
             filename: "Ternary-Bonsai-2.5-27B-Q2_0.gguf".to_string(),
@@ -457,54 +468,55 @@ pub fn fetch_remote_catalog() -> Vec<DownloadableModel> {
 
     if let Ok(meta) = crate::backend::http_get_json_resilient(&api_url, 10) {
         if let Some(siblings) = meta.get("siblings").and_then(|s| s.as_array()) {
-                let mut mmproj_file: Option<String> = None;
-                let mut model_files: Vec<(String, Option<u64>)> = Vec::new();
+            let mut mmproj_file: Option<String> = None;
+            let mut model_files: Vec<(String, Option<u64>)> = Vec::new();
 
-                for s in siblings {
-                    let Some(fname) = s.get("rfilename").and_then(|v| v.as_str()) else {
-                        continue;
-                    };
-                    let low = fname.to_ascii_lowercase();
-                    if !low.ends_with(".gguf") {
-                        continue;
-                    }
-                    if low.contains("mmproj") {
-                        mmproj_file = Some(fname.to_string());
-                    } else {
-                        let size = s
-                            .get("size")
+            for s in siblings {
+                let Some(fname) = s.get("rfilename").and_then(|v| v.as_str()) else {
+                    continue;
+                };
+                let low = fname.to_ascii_lowercase();
+                if !low.ends_with(".gguf") {
+                    continue;
+                }
+                if low.contains("mmproj") {
+                    mmproj_file = Some(fname.to_string());
+                } else {
+                    let size = s.get("size").and_then(|v| v.as_u64()).or_else(|| {
+                        s.get("lfs")
+                            .and_then(|l| l.get("size"))
                             .and_then(|v| v.as_u64())
-                            .or_else(|| s.get("lfs").and_then(|l| l.get("size")).and_then(|v| v.as_u64()));
-                        model_files.push((fname.to_string(), size));
-                    }
-                }
-
-                for (fname, size_opt) in model_files {
-                    let quant = extract_quant_tag(&fname);
-                    let size_label = size_opt
-                        .map(format_bytes)
-                        .unwrap_or_else(|| "~7 GB".to_string());
-                    let companions = mmproj_file.iter().cloned().collect::<Vec<_>>();
-                    let vision_supported = !companions.is_empty();
-                    let leaf_display = Path::new(&fname)
-                        .file_name()
-                        .and_then(|n| n.to_str())
-                        .map(clean_display_name)
-                        .unwrap_or_else(|| fname.clone());
-
-                    catalog.push(DownloadableModel {
-                        id: format!("{HF_BONSAI_REPO}/{fname}"),
-                        display_name: leaf_display,
-                        repo_id: HF_BONSAI_REPO.to_string(),
-                        filename: fname,
-                        companion_files: companions,
-                        size_label,
-                        vram_hint: vram_hint_for_quant(&quant),
-                        format: ModelFormat::Gguf,
-                        quant_tag: quant,
-                        vision_supported,
                     });
+                    model_files.push((fname.to_string(), size));
                 }
+            }
+
+            for (fname, size_opt) in model_files {
+                let quant = extract_quant_tag(&fname);
+                let size_label = size_opt
+                    .map(format_bytes)
+                    .unwrap_or_else(|| "~7 GB".to_string());
+                let companions = mmproj_file.iter().cloned().collect::<Vec<_>>();
+                let vision_supported = !companions.is_empty();
+                let leaf_display = Path::new(&fname)
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .map(clean_display_name)
+                    .unwrap_or_else(|| fname.clone());
+
+                catalog.push(DownloadableModel {
+                    id: format!("{HF_BONSAI_REPO}/{fname}"),
+                    display_name: leaf_display,
+                    repo_id: HF_BONSAI_REPO.to_string(),
+                    filename: fname,
+                    companion_files: companions,
+                    size_label,
+                    vram_hint: vram_hint_for_quant(&quant),
+                    format: ModelFormat::Gguf,
+                    quant_tag: quant,
+                    vision_supported,
+                });
+            }
         }
     }
 
@@ -519,13 +531,15 @@ pub fn fetch_remote_catalog() -> Vec<DownloadableModel> {
 
 fn read_u32_le<R: Read>(r: &mut R) -> Result<u32, String> {
     let mut buf = [0u8; 4];
-    r.read_exact(&mut buf).map_err(|e| format!("GGUF read u32 failed: {e}"))?;
+    r.read_exact(&mut buf)
+        .map_err(|e| format!("GGUF read u32 failed: {e}"))?;
     Ok(u32::from_le_bytes(buf))
 }
 
 fn read_u64_le<R: Read>(r: &mut R) -> Result<u64, String> {
     let mut buf = [0u8; 8];
-    r.read_exact(&mut buf).map_err(|e| format!("GGUF read u64 failed: {e}"))?;
+    r.read_exact(&mut buf)
+        .map_err(|e| format!("GGUF read u64 failed: {e}"))?;
     Ok(u64::from_le_bytes(buf))
 }
 
@@ -558,9 +572,9 @@ fn skip_gguf_string<R: Read + Seek>(r: &mut R) -> Result<(), String> {
 
 fn scalar_type_size(vtype: u32) -> Option<u64> {
     match vtype {
-        0 | 1 | 7 => Some(1), // UINT8, INT8, BOOL
-        2 | 3 => Some(2),     // UINT16, INT16
-        4 | 5 | 6 => Some(4), // UINT32, INT32, FLOAT32
+        0 | 1 | 7 => Some(1),    // UINT8, INT8, BOOL
+        2 | 3 => Some(2),        // UINT16, INT16
+        4 | 5 | 6 => Some(4),    // UINT32, INT32, FLOAT32
         10 | 11 | 12 => Some(8), // UINT64, INT64, FLOAT64
         _ => None,
     }
@@ -638,7 +652,9 @@ pub fn repair_legacy_prism_q2_0_gguf(path: &Path) -> Result<usize, String> {
         let n_tensors = read_u64_le(&mut reader)?;
         let n_kv = read_u64_le(&mut reader)?;
         if n_tensors > 200_000 || n_kv > 200_000 {
-            return Err(format!("GGUF counts out of bounds: tensors={n_tensors}, kv={n_kv}"));
+            return Err(format!(
+                "GGUF counts out of bounds: tensors={n_tensors}, kv={n_kv}"
+            ));
         }
 
         let mut alignment: u64 = 32;

@@ -32,6 +32,9 @@ pub struct DesktopCompanionApp {
     pub is_always_on_top: bool,
     pub toast: Option<Toast>,
     pub hit_test_mgr: WindowHitTestManager,
+    #[allow(dead_code)]
+    pub streaming_msg_idx: Option<usize>,
+    pub thinking_tokens: usize,
     pub start_time: Instant,
     pub last_frame_time: Instant,
 }
@@ -77,6 +80,8 @@ impl DesktopCompanionApp {
                 expires_at: 3.0,
             }),
             hit_test_mgr: WindowHitTestManager::new(),
+            streaming_msg_idx: None,
+            thinking_tokens: 0,
             start_time: Instant::now(),
             last_frame_time: Instant::now(),
         }
@@ -652,34 +657,34 @@ impl eframe::App for DesktopCompanionApp {
 
             // B. Draw Chat Box if open
             if self.is_chat_open {
-                let mut on_send = None;
-                let mut on_toggle_mic = false;
-                let mut on_capture_screen = false;
-                let mut on_close = false;
-
-                self.chat_window.draw(
+                let (actions, _chat_rect) = self.chat_window.draw(
                     ui,
                     &self.messages,
+                    &self.llm_status,
                     self.companion.is_thinking,
-                    self.is_mic_muted,
+                    self.llm_status.is_busy(),
+                    self.thinking_tokens,
                     self.last_tokens_per_sec,
-                    &mut on_send,
-                    &mut on_toggle_mic,
-                    &mut on_capture_screen,
-                    &mut on_close,
+                    self.is_mic_muted,
                 );
 
-                if let Some(text) = on_send {
+                if let Some(text) = actions.send_text {
                     self.handle_send_message(text, false);
                 }
-                if on_toggle_mic {
+                if actions.stop_generation {
+                    // no-op in GitHub backend (no cancel support)
+                }
+                if actions.clear_chat {
+                    self.messages.clear();
+                }
+                if actions.toggle_mic {
                     self.backend.toggle_mic();
                 }
-                if on_capture_screen {
+                if actions.capture_screen {
                     self.show_toast("Capturing screen for AI companion...".to_string(), 3.0);
                     self.handle_send_message("What is on my screen right now?".to_string(), true);
                 }
-                if on_close {
+                if actions.close {
                     self.is_chat_open = false;
                 }
             }
@@ -802,7 +807,7 @@ impl eframe::App for DesktopCompanionApp {
         // Update OS-level interactive hit regions so background is 100% click-through
         let mut interactive_rects = Vec::with_capacity(6);
         interactive_rects.push(self.companion.get_interactive_rect());
-        if let Some(bubble_r) = self.companion.get_bubble_rect(screen_size.x) {
+        if let Some(bubble_r) = self.companion.get_bubble_rect(ctx) {
             interactive_rects.push(bubble_r);
         }
         interactive_rects.push(self.toolbar.get_rect());

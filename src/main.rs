@@ -5,6 +5,7 @@ mod chat;
 mod companion;
 mod config;
 mod hardware;
+mod markdown;
 mod models;
 mod screen;
 mod theme;
