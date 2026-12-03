@@ -2,6 +2,7 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 use eframe::egui::{self, Pos2, Rect, Vec2};
 
+use crate::agentic_ability::approval::ApprovalRequest;
 use crate::backend::{BackendEvent, BackendHandle};
 use crate::chat::ChatWindow;
 use crate::companion::Companion;
@@ -30,6 +31,11 @@ pub struct DesktopCompanionApp {
     pub is_mic_muted: bool,
     pub is_voice_muted: bool,
     pub is_always_on_top: bool,
+    pub is_agentic_mode: bool,
+    pub pre_agentic_voice_muted: Option<bool>,
+    pub agentic_workspace: Option<PathBuf>,
+    pub pending_approval: Option<ApprovalRequest>,
+    pub approval_modal_rect: Option<Rect>,
     pub toast: Option<Toast>,
     pub hit_test_mgr: WindowHitTestManager,
     pub start_time: Instant,
@@ -72,6 +78,11 @@ impl DesktopCompanionApp {
             is_mic_muted: true,
             is_voice_muted: false,
             is_always_on_top: true,
+            is_agentic_mode: false,
+            pre_agentic_voice_muted: None,
+            agentic_workspace: None,
+            pending_approval: None,
+            approval_modal_rect: None,
             toast: Some(Toast {
                 message: "🟢 Desktop Companion Active".to_string(),
                 expires_at: 3.0,
@@ -181,9 +192,10 @@ impl DesktopCompanionApp {
                                 .truncate(),
                             );
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                let idle_btn_bg = ui.visuals().widgets.inactive.weak_bg_fill;
                                 let close_btn = egui::Button::new(
                                     egui::RichText::new("✕")
-                                        .color(t.text_secondary)
+                                        .color(crate::theme::text_for_fill(idle_btn_bg, true))
                                         .size(11.0),
                                 )
                                 .rounding(t.rounding_control);
@@ -204,7 +216,7 @@ impl DesktopCompanionApp {
                                 .show(ui, |ui| {
                                     ui.label(
                                         egui::RichText::new(&self.active_engine_label)
-                                            .color(t.accent)
+                                            .color(t.text_primary)
                                             .size(10.5)
                                             .strong(),
                                     );
@@ -315,7 +327,7 @@ impl DesktopCompanionApp {
                                                             |ui| {
                                                                 ui.label(
                                                                     egui::RichText::new("✓")
-                                                                        .color(t.status_live)
+                                                                        .color(t.text_active_control)
                                                                         .size(12.0)
                                                                         .strong(),
                                                                 );
@@ -327,7 +339,7 @@ impl DesktopCompanionApp {
                                                 ui.horizontal(|ui| {
                                                     ui.label(
                                                         egui::RichText::new(&model.quant_tag)
-                                                            .color(t.accent)
+                                                            .color(t.text_primary)
                                                             .size(10.5),
                                                     );
                                                     ui.label(
@@ -394,9 +406,10 @@ impl DesktopCompanionApp {
 
                             if self.is_download_section_open {
                                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                    let idle_btn_bg = ui.visuals().widgets.inactive.weak_bg_fill;
                                     let refresh_btn = egui::Button::new(
                                         egui::RichText::new("Refresh")
-                                            .color(t.text_secondary)
+                                            .color(crate::theme::text_for_fill(idle_btn_bg, false))
                                             .size(10.5),
                                     )
                                     .rounding(t.rounding_badge);
@@ -475,7 +488,7 @@ impl DesktopCompanionApp {
                                                                 |ui| {
                                                                     let dl_btn = egui::Button::new(
                                                                         egui::RichText::new("Download")
-                                                                            .color(t.text_active_control)
+                                                                            .color(crate::theme::active_text_for_fill(t.bg_active_control))
                                                                             .size(11.0)
                                                                             .strong(),
                                                                     )
@@ -627,8 +640,50 @@ impl eframe::App for DesktopCompanionApp {
                     });
                     self.chat_window.should_scroll_to_bottom = true;
                 }
+                BackendEvent::ApprovalRequested(req) => {
+                    self.pending_approval = Some(req);
+                    self.show_toast("Command approval required".to_string(), 4.0);
+                }
+                BackendEvent::AgenticWorkspaceChanged(path) => {
+                    let leaf = path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .map(|s| s.to_string())
+                        .unwrap_or_else(|| path.display().to_string());
+                    self.agentic_workspace = Some(path.clone());
+                    self.show_toast(format!("Folder: {leaf}"), 3.0);
+                    self.messages.push(ChatMessage {
+                        id: format!("ws_{current_time}"),
+                        role: MessageRole::System,
+                        text: format!(
+                            "Agentic workspace set to: {} (full write/edit/delete/create rights)",
+                            path.display()
+                        ),
+                        emotion: None,
+                        timestamp: "Tool".to_string(),
+                    });
+                    self.chat_window.should_scroll_to_bottom = true;
+                }
+                BackendEvent::ToolLog(msg) => {
+                    self.messages.push(ChatMessage {
+                        id: format!("tool_{current_time}"),
+                        role: MessageRole::System,
+                        text: msg,
+                        emotion: None,
+                        timestamp: "Tool".to_string(),
+                    });
+                    self.chat_window.should_scroll_to_bottom = true;
+                }
                 BackendEvent::Error(err) => {
-                    self.show_toast(format!("⚠️ {err}"), 4.0);
+                    self.show_toast(format!("⚠️ {err}"), 6.0);
+                    self.messages.push(ChatMessage {
+                        id: format!("err_{current_time}"),
+                        role: MessageRole::System,
+                        text: format!("⚠️ {err}"),
+                        emotion: None,
+                        timestamp: "Error".to_string(),
+                    });
+                    self.chat_window.should_scroll_to_bottom = true;
                     self.companion.is_thinking = false;
                 }
             }
@@ -692,6 +747,8 @@ impl eframe::App for DesktopCompanionApp {
                 self.is_chat_open,
                 self.companion.is_roaming,
                 self.is_models_open,
+                self.is_agentic_mode,
+                self.agentic_workspace.as_deref(),
                 &self.llm_status,
                 &self.active_model_name,
                 &self.active_engine_label,
@@ -708,6 +765,7 @@ impl eframe::App for DesktopCompanionApp {
 
             if actions.toggle_voice {
                 self.is_voice_muted = !self.is_voice_muted;
+                self.pre_agentic_voice_muted = None;
                 self.backend.set_voice_muted(self.is_voice_muted);
                 self.show_toast(
                     if self.is_voice_muted { "AI Voice: MUTED" } else { "AI Voice: ACTIVE" }.to_string(),
@@ -739,12 +797,59 @@ impl eframe::App for DesktopCompanionApp {
                 }
             }
 
+            if actions.toggle_agentic {
+                self.is_agentic_mode = !self.is_agentic_mode;
+                self.backend.set_agentic_mode(self.is_agentic_mode);
+                if self.is_agentic_mode {
+                    self.pre_agentic_voice_muted = Some(self.is_voice_muted);
+                    self.is_mic_muted = true;
+                    self.companion.is_listening = false;
+                    self.backend.set_mic_muted(true);
+                    self.is_voice_muted = true;
+                    self.companion.is_speaking = false;
+                    self.backend.set_voice_muted(true);
+                    self.show_toast("Agentic ON (XHigh · Audio Muted)".to_string(), 2.5);
+                } else {
+                    if let Some(prev_voice_muted) = self.pre_agentic_voice_muted.take() {
+                        self.is_voice_muted = prev_voice_muted;
+                        self.backend.set_voice_muted(prev_voice_muted);
+                    }
+                    self.show_toast("Agentic OFF (Companion Mode)".to_string(), 2.5);
+                }
+            }
+
+            if actions.pick_agentic_folder {
+                self.backend.pick_agentic_workspace_folder();
+            }
+
             // C2. Draw Floating Model Switcher Popover if open
             if self.is_models_open {
                 let pop_rect = self.draw_model_popover(ctx, toolbar_rect);
                 self.model_popover_rect = Some(pop_rect);
             } else {
                 self.model_popover_rect = None;
+            }
+
+            // C3. Draw Human Verification Modal for Agentic Commands / Deletions
+            if let Some(req) = self.pending_approval.clone() {
+                let (decision, modal_rect) =
+                    crate::agentic_ability::ui::draw_approval_modal(ctx, &req);
+                self.approval_modal_rect = Some(modal_rect);
+                if let Some(allow) = decision {
+                    self.backend.respond_approval(req.id, allow);
+                    self.pending_approval = None;
+                    self.show_toast(
+                        if allow {
+                            "Command allowed"
+                        } else {
+                            "Command denied"
+                        }
+                        .to_string(),
+                        2.5,
+                    );
+                }
+            } else {
+                self.approval_modal_rect = None;
             }
 
             if actions.toggle_always_on_top {
@@ -811,6 +916,9 @@ impl eframe::App for DesktopCompanionApp {
         }
         if let Some(pop_rect) = self.model_popover_rect {
             interactive_rects.push(pop_rect);
+        }
+        if let Some(modal_rect) = self.approval_modal_rect {
+            interactive_rects.push(modal_rect);
         }
         if self.toast.is_some() {
             let toast_w = 260.0;

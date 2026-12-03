@@ -1,3 +1,5 @@
+#[path = "AgenticAbility/mod.rs"]
+mod agentic_ability;
 mod app;
 mod audio;
 mod backend;

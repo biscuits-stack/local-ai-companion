@@ -11,6 +11,10 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use crate::agentic_ability::{
+    approval::{ApprovalDecision, ApprovalRequest},
+    tool_calling, AgenticRuntime,
+};
 use crate::audio::AudioEngine;
 use crate::config::RuntimeConfig;
 use crate::hardware::{self, HardwareProfile, ReleaseAsset, SelectedAssets, TargetArch, TargetOs};
@@ -21,26 +25,76 @@ use crate::types::{CompanionEmotion, LlmStatus};
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
-const SYSTEM_PROMPT: &str = "You are Shrimp, an intelligent, charming, and lively desktop AI companion. \
+const COMPANION_SYSTEM_PROMPT: &str = "You are Shrimp, an intelligent, charming, and lively desktop AI companion. \
 You have three core capabilities: you can HEAR the user through their microphone, \
 you can TALK back naturally with expressive emotion and neural voice, and you can SEE the user's screen \
 whenever they ask or send a screenshot.\n\n\
 CRITICAL RULES:\n\
-1. Every sentence you speak MUST begin with an emotion bracket reflecting your tone, \
+1. Answer in this format: [emotion] output. Example: [Happy] Hi there user! Every sentence you speak MUST begin with an emotion bracket reflecting your tone, \
 such as [happy], [attentive], [curious], [vibing], [surprise], [surprisepout], [guilty], or [sad].\n\
-2. Keep your responses natural, concise, engaging, and conversational.\n\
+2. Keep your answers brief, natural, engaging, and conversational, from 1 to 3 sentences.\n\
 3. When [LIVE SCREEN DATA] (text currently visible on the user's screen) or a screenshot image is attached to the latest user message, \
 answer immediately, concisely, and strictly from that latest capture. Ignore older screen topics from previous turns.\n\
 4. If the user asks about their screen, window, or visual content and NO [LIVE SCREEN DATA] or screenshot is attached yet, \
 reply with ONLY the exact token [CAPTURE_SCREEN] and nothing else so the system captures it for you. \
 NEVER pretend to be looking, analyzing, or ask the user to wait (never say \"let me take a look\", \"give me a moment\", or \"still analyzing\").";
 
+const AGENTIC_SYSTEM_PROMPT: &str = "Define the reality, separate symptoms from the problem, check the facts, set the boundary. \
+Then diagnose the root cause, break it down, ask \"Why?\" repeatedly at most 5 times, spot your assumptions. \
+Then go on to design options: generate multiple paths, remove constraints temporarily, and do not judge yet. \
+Then, decide and commit, weight trade offs, check second order effects, pick one and define your next step. \
+Finally, deliver and review: whether it work or not, execute in small loop, measure against your goal to make sure you do not drift. \
+Do the whole process at most 3 times\n\n\
+SCREEN VISION:\n\
+- You can SEE the user's screen whenever they ask or send a screenshot.\n\
+- When [LIVE SCREEN DATA] (text currently visible on the user's screen) or a screenshot image is attached to the latest user message, \
+answer immediately and strictly from that latest capture, ignoring older screen topics from previous turns.\n\
+- If the user asks about their screen, window, or visual content and NO [LIVE SCREEN DATA] or screenshot is attached yet, \
+reply with ONLY the exact token [CAPTURE_SCREEN] and nothing else so the system captures it for you. \
+NEVER pretend to be looking, analyzing, or ask the user to wait.\n\n\
+SANDBOX & TOOLS:\n\
+- You have access to an active workspace folder and tools: run_command, list_files, read_file, write_file, edit_file, and delete_file.\n\
+- Inside the user-chosen workspace folder, you have full rights to create, read, write, edit, and delete files.\n\
+- Prefer list_files, read_file, write_file, and edit_file over run_command whenever possible.\n\
+- You are running on Windows (cmd.exe), NOT Linux/bash. Never use ls, cat, pwd, rm, or python3; use dir, type, or del if you need shell commands.\n\
+- Every run_command call requires explicit human approval before executing. Always explain why in the reason field and keep commands scoped to the workspace folder.\n\
+- Always call read_file on an existing file before calling edit_file on it.\n\
+- Call tools directly instead of announcing what you are about to do. Write complete code—never write placeholders like \"[written: ...]\" or \"// TODO: rest of code\".\n\
+- When building websites or large outputs, split into clean modular files (e.g., index.html, styles.css, script.js) and write one file per tool call.\n\
+- Before your final answer, verify the files you created/edited using list_files or a quick syntax check (e.g., node --check if Node.js is available) and clean up any temporary test files you made.\n\
+- Only report file paths, behaviors, and command/test results that you directly observed in tool outputs from this session. If a tool failed, fix it or report the exact error.";
+
+fn active_system_prompt(agentic_mode: bool) -> &'static str {
+    if agentic_mode {
+        AGENTIC_SYSTEM_PROMPT
+    } else {
+        COMPANION_SYSTEM_PROMPT
+    }
+}
+
 const SCREENSHOT_TRIGGERS: &[&str] = &[
-    "screen",
+    "on my screen",
+    "on the screen",
+    "at my screen",
+    "at the screen",
+    "see my screen",
+    "check my screen",
+    "watch my screen",
+    "read my screen",
+    "from my screen",
+    "off my screen",
+    "my screen right now",
+    "what's on my",
+    "what is on my",
     "screenshot",
-    "monitor",
-    "desktop",
-    "display",
+    "on my monitor",
+    "on the monitor",
+    "at my monitor",
+    "on my desktop",
+    "on the desktop",
+    "my desktop right now",
+    "my display",
+    "this display",
     "looking at",
     "look at this",
     "look at that",
@@ -105,6 +159,9 @@ pub enum BackendEvent {
         emotion: CompanionEmotion,
     },
     UserVoiceMessage(String),
+    ApprovalRequested(ApprovalRequest),
+    AgenticWorkspaceChanged(PathBuf),
+    ToolLog(String),
     Error(String),
 }
 
@@ -118,12 +175,15 @@ enum LlmControl {
 pub struct BackendHandle {
     pub cmd_sender: Sender<BackendCommand>,
     llm_ctrl_sender: Sender<LlmControl>,
+    event_tx: Sender<BackendEvent>,
     pub event_receiver: Receiver<BackendEvent>,
     #[allow(dead_code)]
     pub is_connected: Arc<AtomicBool>,
     #[allow(dead_code)]
     pub llm_status: Arc<Mutex<LlmStatus>>,
     voice_muted: Arc<AtomicBool>,
+    agentic_mode: Arc<AtomicBool>,
+    agentic_runtime: Arc<AgenticRuntime>,
     audio: Arc<AudioEngine>,
     llama_child: Arc<Mutex<Option<Child>>>,
     we_spawned_llama: Arc<AtomicBool>,
@@ -142,6 +202,8 @@ impl BackendHandle {
         let active_has_vision = Arc::new(AtomicBool::new(cfg.mmproj_path.is_some()));
         let active_model_label = Arc::new(Mutex::new("Ternary-Bonsai-2.5-27B-Q2_0".to_string()));
         let voice_muted = Arc::new(AtomicBool::new(false));
+        let agentic_mode = Arc::new(AtomicBool::new(false));
+        let agentic_runtime = Arc::new(AgenticRuntime::new(cfg.root_dir.join("sandbox")));
         let llama_child = Arc::new(Mutex::new(None));
         let we_spawned_llama = Arc::new(AtomicBool::new(false));
 
@@ -189,6 +251,8 @@ impl BackendHandle {
             let active_strata_ref = active_is_strata.clone();
             let active_vision_ref = active_has_vision.clone();
             let active_label_ref = active_model_label.clone();
+            let agentic_ref = agentic_mode.clone();
+            let runtime_ref = agentic_runtime.clone();
             let audio_ref = audio.clone();
             thread::spawn(move || {
                 run_backend_worker(
@@ -199,6 +263,8 @@ impl BackendHandle {
                     active_strata_ref,
                     active_vision_ref,
                     active_label_ref,
+                    agentic_ref,
+                    runtime_ref,
                     audio_ref,
                 );
             });
@@ -207,10 +273,13 @@ impl BackendHandle {
         Self {
             cmd_sender: cmd_tx,
             llm_ctrl_sender: llm_ctrl_tx,
+            event_tx,
             event_receiver: event_rx,
             is_connected,
             llm_status,
             voice_muted,
+            agentic_mode,
+            agentic_runtime,
             audio,
             llama_child,
             we_spawned_llama,
@@ -221,8 +290,33 @@ impl BackendHandle {
         self.voice_muted.store(muted, Ordering::Relaxed);
     }
 
+    pub fn set_mic_muted(&self, muted: bool) {
+        self.audio.set_mic_active(!muted);
+    }
+
+    pub fn set_agentic_mode(&self, enabled: bool) {
+        self.agentic_mode.store(enabled, Ordering::Relaxed);
+    }
+
+    pub fn pick_agentic_workspace_folder(&self) {
+        self.agentic_runtime
+            .open_folder_picker(self.event_tx.clone());
+    }
+
+    pub fn respond_approval(&self, request_id: u64, allow: bool) {
+        let decision = if allow {
+            ApprovalDecision::Allow
+        } else {
+            ApprovalDecision::Deny("Denied by user.".to_string())
+        };
+        self.agentic_runtime
+            .approval_gate()
+            .respond(request_id, decision);
+    }
+
     /// Cleanly kills ONLY the child process trees spawned by this app and stops native audio.
     pub fn shutdown(&self) {
+        self.agentic_runtime.shutdown();
         self.audio.shutdown();
         terminate_owned_child(
             &self.llama_child,
@@ -1821,6 +1915,17 @@ fn run_llama_supervisor(
             llm_addr
         );
         we_spawned_llama.store(false, Ordering::SeqCst);
+        if let Ok(props) = http_get_json_resilient(&format!("{llm_base_url}/props"), 3) {
+            if let Some(n_ctx) = props
+                .get("default_generation_settings")
+                .and_then(|d| d.get("n_ctx"))
+                .and_then(|v| v.as_u64())
+                .filter(|&c| c >= 2048)
+            {
+                active_ctx_size.store(n_ctx as u32, Ordering::Relaxed);
+                println!("[LLM Supervisor] Synced active_ctx_size from server /props: {n_ctx}");
+            }
+        }
     } else {
         if let Err(err) = launch_selected_model(
             &mut cfg,
@@ -2125,15 +2230,32 @@ fn build_user_message_with_screen(
     (msg, toks, 0)
 }
 
+pub(crate) fn strip_think_blocks(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(start) = rest.find("<think>") {
+        out.push_str(&rest[..start]);
+        let after_start = &rest[start + "<think>".len()..];
+        if let Some(end) = after_start.find("</think>") {
+            rest = &after_start[end + "</think>".len()..];
+        } else {
+            rest = "";
+            break;
+        }
+    }
+    out.push_str(rest);
+    out.trim().to_string()
+}
+
 fn extract_reply_content(json: &serde_json::Value) -> String {
-    json.get("choices")
+    let raw = json
+        .get("choices")
         .and_then(|c| c.get(0))
         .and_then(|c| c.get("message"))
         .and_then(|m| m.get("content"))
         .and_then(|s| s.as_str())
-        .unwrap_or("")
-        .trim()
-        .to_string()
+        .unwrap_or("");
+    strip_think_blocks(raw)
 }
 
 fn estimate_tokens(text: &str) -> usize {
@@ -2142,11 +2264,32 @@ fn estimate_tokens(text: &str) -> usize {
 }
 
 fn estimate_message_tokens(msg: &serde_json::Value) -> usize {
-    if let Some(s) = msg.get("content").and_then(|c| c.as_str()) {
-        estimate_tokens(s)
-    } else {
-        estimate_tokens(&msg.to_string())
-    }
+    let content_toks = match msg.get("content") {
+        Some(serde_json::Value::String(s)) => estimate_tokens(s),
+        Some(serde_json::Value::Array(parts)) => {
+            let mut total = 8usize;
+            for part in parts {
+                match part.get("type").and_then(|t| t.as_str()) {
+                    Some("text") => {
+                        let txt = part.get("text").and_then(|t| t.as_str()).unwrap_or("");
+                        total += estimate_tokens(txt);
+                    }
+                    Some("image_url") => {
+                        // Fixed multimodal vision budget; never count raw base64 byte length.
+                        total += 1024;
+                    }
+                    _ => total += 64,
+                }
+            }
+            total
+        }
+        _ => 16,
+    };
+    let tool_call_toks = msg
+        .get("tool_calls")
+        .map(|tc| estimate_tokens(&tc.to_string()) + 16)
+        .unwrap_or(0);
+    content_toks + tool_call_toks
 }
 
 fn trim_history_to_budget(
@@ -2169,10 +2312,287 @@ fn trim_history_to_budget(
     kept_reversed
 }
 
+fn looks_like_unfinished_tool_intent(text: &str) -> bool {
+    let trimmed = text.trim();
+    if trimmed.is_empty() || trimmed.chars().count() > 600 {
+        return false;
+    }
+    if trimmed.ends_with(':') {
+        return true;
+    }
+    let low = trimmed.to_ascii_lowercase();
+    const INTENT_PHRASES: &[&str] = &[
+        "let me verify",
+        "let me check",
+        "let me inspect",
+        "let me read",
+        "let me write",
+        "let me create",
+        "let me edit",
+        "let me update",
+        "let me fix",
+        "let me run",
+        "let me test",
+        "let me do a final review",
+        "let me now ",
+        "i will now write",
+        "i'll now write",
+        "next, i'll write",
+        "next, let me",
+    ];
+    INTENT_PHRASES.iter().any(|p| low.contains(p))
+}
+
+fn append_progress_to_user_message(
+    base_user_msg: &serde_json::Value,
+    progress_note: &str,
+) -> serde_json::Value {
+    let mut cloned = base_user_msg.clone();
+    match cloned.get_mut("content") {
+        Some(serde_json::Value::String(s)) => {
+            s.push_str("\n\n");
+            s.push_str(progress_note);
+        }
+        Some(serde_json::Value::Array(parts)) => {
+            if let Some(first_text) = parts
+                .iter_mut()
+                .find(|p| p.get("type").and_then(|t| t.as_str()) == Some("text"))
+                .and_then(|p| p.get_mut("text"))
+                .and_then(|t| t.as_str().map(|s| s.to_string()))
+            {
+                if let Some(text_slot) = parts
+                    .iter_mut()
+                    .find(|p| p.get("type").and_then(|t| t.as_str()) == Some("text"))
+                    .and_then(|p| p.get_mut("text"))
+                {
+                    *text_slot = serde_json::Value::String(format!(
+                        "{first_text}\n\n{progress_note}"
+                    ));
+                }
+            } else {
+                parts.push(serde_json::json!({
+                    "type": "text",
+                    "text": progress_note,
+                }));
+            }
+        }
+        _ => {
+            cloned["content"] = serde_json::Value::String(progress_note.to_string());
+        }
+    }
+    cloned
+}
+
+fn compact_working_messages_if_needed(
+    working_messages: &mut Vec<serde_json::Value>,
+    base_user_msg: &serde_json::Value,
+    executed_tool_logs: &[String],
+    ctx_limit: usize,
+    estimate_fn: impl Fn(&[serde_json::Value]) -> usize,
+) -> bool {
+    let threshold = (ctx_limit.saturating_mul(65)) / 100;
+    if working_messages.len() <= 6 || estimate_fn(working_messages) <= threshold {
+        return false;
+    }
+
+    let n = working_messages.len();
+    let candidate = n.saturating_sub(4).max(3);
+    let chosen_tail = (candidate..n)
+        .find(|&idx| {
+            working_messages[idx]
+                .get("role")
+                .and_then(|r| r.as_str())
+                == Some("assistant")
+        })
+        .or_else(|| {
+            (3..candidate).rev().take(4).find(|&idx| {
+                working_messages[idx]
+                    .get("role")
+                    .and_then(|r| r.as_str())
+                    == Some("assistant")
+            })
+        })
+        .unwrap_or(n);
+
+    let recent_logs: Vec<&str> = executed_tool_logs
+        .iter()
+        .rev()
+        .take(24)
+        .map(|s| s.as_str())
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect();
+    let summary_body = if recent_logs.is_empty() {
+        "- (no workspace tools completed yet)".to_string()
+    } else {
+        format!("- {}", recent_logs.join("\n- "))
+    };
+    let progress_note = format!(
+        "[Earlier tool rounds were compacted to preserve context headroom. Completed workspace actions so far:\n{summary_body}\nContinue with remaining steps; call read_file if you need to inspect any file.]"
+    );
+
+    let mut rebuilt = Vec::with_capacity(2 + n.saturating_sub(chosen_tail));
+    rebuilt.push(working_messages[0].clone());
+    rebuilt.push(append_progress_to_user_message(base_user_msg, &progress_note));
+    rebuilt.extend(working_messages[chosen_tail..].iter().cloned());
+
+    if rebuilt.len() >= n && estimate_fn(&rebuilt) >= estimate_fn(working_messages) {
+        return false;
+    }
+    *working_messages = rebuilt;
+    true
+}
+
+fn push_user_nudge_with_alternation(
+    working_messages: &mut Vec<serde_json::Value>,
+    assistant_placeholder: &str,
+    user_nudge: &str,
+) {
+    let ends_with_user = working_messages
+        .last()
+        .and_then(|m| m.get("role"))
+        .and_then(|r| r.as_str())
+        == Some("user");
+    if ends_with_user {
+        working_messages.push(serde_json::json!({
+            "role": "assistant",
+            "content": assistant_placeholder,
+        }));
+    }
+    working_messages.push(serde_json::json!({
+        "role": "user",
+        "content": user_nudge,
+    }));
+}
+
 enum CompletionError {
-    Status(u16),
+    Status(u16, String),
     Json(String),
     Request(String),
+}
+
+fn compact_http_error_body(raw: String) -> String {
+    let single_line = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    if single_line.chars().count() > 300 {
+        let clipped: String = single_line.chars().take(297).collect();
+        format!("{clipped}...")
+    } else {
+        single_line
+    }
+}
+
+fn compute_think_budget(max_tokens: u32) -> u32 {
+    let reserve_for_output = (max_tokens / 2)
+        .max(256)
+        .min(max_tokens.saturating_sub(64));
+    let max_think = max_tokens.saturating_sub(reserve_for_output).max(64);
+    (max_tokens / 4).clamp(256, 2048).min(max_think)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ThinkingConfig {
+    Off,
+    OffMinimal,
+    Effort(&'static str),
+    EnabledDefault,
+}
+
+fn build_completion_payload(
+    model_name: &str,
+    messages: &[serde_json::Value],
+    max_tokens: u32,
+    thinking: ThinkingConfig,
+    is_strata: bool,
+    tools: Option<&[serde_json::Value]>,
+) -> serde_json::Value {
+    let temperature = match thinking {
+        ThinkingConfig::Off | ThinkingConfig::OffMinimal => 0.7,
+        ThinkingConfig::Effort(_) | ThinkingConfig::EnabledDefault => 0.2,
+    };
+    let mut payload = serde_json::json!({
+        "model": model_name,
+        "messages": messages,
+        "temperature": temperature,
+        "max_tokens": max_tokens
+    });
+
+    if let Some(obj) = payload.as_object_mut() {
+        if let Some(t) = tools.filter(|arr| !arr.is_empty()) {
+            obj.insert("tools".to_string(), serde_json::json!(t));
+            obj.insert("tool_choice".to_string(), serde_json::json!("auto"));
+        }
+        match thinking {
+            ThinkingConfig::Off => {
+                obj.insert("enable_thinking".to_string(), serde_json::json!(false));
+                obj.insert("reasoning_budget_tokens".to_string(), serde_json::json!(0));
+                obj.insert(
+                    "chat_template_kwargs".to_string(),
+                    serde_json::json!({ "enable_thinking": false }),
+                );
+            }
+            ThinkingConfig::OffMinimal => {
+                obj.insert("enable_thinking".to_string(), serde_json::json!(false));
+                obj.insert(
+                    "chat_template_kwargs".to_string(),
+                    serde_json::json!({ "enable_thinking": false }),
+                );
+            }
+            ThinkingConfig::Effort(effort) => {
+                obj.insert("enable_thinking".to_string(), serde_json::json!(true));
+                obj.insert("reasoning_effort".to_string(), serde_json::json!(effort));
+                if !is_strata {
+                    let think_budget = compute_think_budget(max_tokens);
+                    obj.insert(
+                        "reasoning_budget_tokens".to_string(),
+                        serde_json::json!(think_budget),
+                    );
+                    obj.insert(
+                        "reasoning_budget_message".to_string(),
+                        serde_json::json!(
+                            "\nConclude reasoning now and output the tool call or final answer.\n"
+                        ),
+                    );
+                }
+                obj.insert(
+                    "chat_template_kwargs".to_string(),
+                    serde_json::json!({
+                        "enable_thinking": true,
+                        "reasoning_effort": effort
+                    }),
+                );
+            }
+            ThinkingConfig::EnabledDefault => {
+                obj.insert("enable_thinking".to_string(), serde_json::json!(true));
+                if !is_strata {
+                    let think_budget = compute_think_budget(max_tokens);
+                    obj.insert(
+                        "reasoning_budget_tokens".to_string(),
+                        serde_json::json!(think_budget),
+                    );
+                    obj.insert(
+                        "reasoning_budget_message".to_string(),
+                        serde_json::json!(
+                            "\nConclude reasoning now and output the tool call or final answer.\n"
+                        ),
+                    );
+                }
+                obj.insert(
+                    "chat_template_kwargs".to_string(),
+                    serde_json::json!({ "enable_thinking": true }),
+                );
+            }
+        }
+    }
+
+    payload
+}
+
+fn request_timeout_for_thinking(thinking: ThinkingConfig) -> Option<Duration> {
+    match thinking {
+        ThinkingConfig::Off | ThinkingConfig::OffMinimal => Some(Duration::from_secs(180)),
+        ThinkingConfig::Effort(_) | ThinkingConfig::EnabledDefault => None,
+    }
 }
 
 fn send_completion_request(
@@ -2180,24 +2600,88 @@ fn send_completion_request(
     model_name: &str,
     messages: &[serde_json::Value],
     max_tokens: u32,
+    thinking: ThinkingConfig,
+    is_strata: bool,
+    tools: Option<&[serde_json::Value]>,
 ) -> Result<serde_json::Value, CompletionError> {
-    let payload = serde_json::json!({
-        "model": model_name,
-        "messages": messages,
-        "temperature": 0.7,
-        "max_tokens": max_tokens
-    });
+    let payload =
+        build_completion_payload(model_name, messages, max_tokens, thinking, is_strata, tools);
 
-    let res = ureq::post(chat_url)
-        .timeout(Duration::from_secs(180))
+    let mut req = ureq::post(chat_url);
+    if let Some(dur) = request_timeout_for_thinking(thinking) {
+        req = req.timeout(dur);
+    }
+
+    let res = req
         .send_json(&payload)
         .map_err(|e| match e {
-            ureq::Error::Status(code, _) => CompletionError::Status(code),
+            ureq::Error::Status(code, resp) => {
+                let body = compact_http_error_body(resp.into_string().unwrap_or_default());
+                if !body.is_empty() {
+                    println!("[LLM] HTTP {code} error body: {body}");
+                }
+                CompletionError::Status(code, body)
+            }
             other => CompletionError::Request(other.to_string()),
         })?;
 
     res.into_json::<serde_json::Value>()
         .map_err(|e| CompletionError::Json(e.to_string()))
+}
+
+fn should_retry_thinking_fallback(err: &CompletionError, allow_400_effort_fallback: bool) -> bool {
+    match err {
+        CompletionError::Status(500, _) => true,
+        CompletionError::Status(400, _) => allow_400_effort_fallback,
+        _ => false,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn send_completion_for_mode(
+    chat_url: &str,
+    model_name: &str,
+    messages: &[serde_json::Value],
+    max_tokens: u32,
+    is_agentic: bool,
+    is_strata: bool,
+    allow_400_effort_fallback: bool,
+    tools: Option<&[serde_json::Value]>,
+) -> Result<serde_json::Value, CompletionError> {
+    let candidates: &[ThinkingConfig] = if is_agentic {
+        &[
+            ThinkingConfig::Effort("xhigh"),
+            ThinkingConfig::Effort("high"),
+            ThinkingConfig::EnabledDefault,
+        ]
+    } else {
+        &[ThinkingConfig::Off, ThinkingConfig::OffMinimal]
+    };
+
+    let mut last_err = None;
+    for (idx, &cfg) in candidates.iter().enumerate() {
+        match send_completion_request(
+            chat_url,
+            model_name,
+            messages,
+            max_tokens,
+            cfg,
+            is_strata,
+            tools,
+        ) {
+            Ok(json) => return Ok(json),
+            Err(err) => {
+                let has_next = idx + 1 < candidates.len();
+                if has_next && should_retry_thinking_fallback(&err, allow_400_effort_fallback) {
+                    last_err = Some(err);
+                    continue;
+                }
+                return Err(err);
+            }
+        }
+    }
+
+    Err(last_err.unwrap_or_else(|| CompletionError::Request("No completion attempts executed".to_string())))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2212,6 +2696,8 @@ fn execute_llm_chat(
     active_is_strata: &Arc<AtomicBool>,
     active_has_vision: &Arc<AtomicBool>,
     active_model_label: &Arc<Mutex<String>>,
+    agentic_mode: &Arc<AtomicBool>,
+    agentic_runtime: &Arc<AgenticRuntime>,
     event_tx: &Sender<BackendEvent>,
     audio: &Arc<AudioEngine>,
 ) {
@@ -2219,6 +2705,15 @@ fn execute_llm_chat(
         phase: "thinking".to_string(),
         emotion: CompanionEmotion::Thinking,
     });
+
+    let is_agentic = agentic_mode.load(Ordering::Relaxed);
+    let is_strata = active_is_strata.load(Ordering::Relaxed);
+    let system_prompt = active_system_prompt(is_agentic);
+    let tools_schema = if is_agentic {
+        Some(tool_calling::agentic_tools_schema())
+    } else {
+        None
+    };
 
     let take_screen = force_screenshot || should_take_screenshot(user_text);
     let has_native_vision = active_has_vision.load(Ordering::Relaxed);
@@ -2239,12 +2734,33 @@ fn execute_llm_chat(
     };
 
     let ctx_limit = (active_ctx_size.load(Ordering::Relaxed).max(2048)) as usize;
-    let max_cap = if active_is_strata.load(Ordering::Relaxed) {
+    let max_cap = if is_agentic {
+        if is_strata {
+            cfg_max_tokens.max(4096)
+        } else {
+            ctx_limit as u32
+        }
+    } else if is_strata {
         cfg_max_tokens.min(1024)
     } else {
         cfg_max_tokens
     };
     let reply_tokens = max_cap.min((ctx_limit / 2) as u32).max(256);
+
+    let estimate_turn_tokens = |msgs: &[serde_json::Value]| -> usize {
+        let msg_toks: usize = msgs.iter().map(estimate_message_tokens).sum();
+        let tool_toks = if is_agentic { 450 } else { 0 };
+        msg_toks + tool_toks + 256
+    };
+    let compute_reply_tokens = |msgs: &[serde_json::Value]| -> u32 {
+        if is_agentic {
+            let used = estimate_turn_tokens(msgs);
+            let avail = ctx_limit.saturating_sub(used);
+            (max_cap as usize).min(avail).max(512) as u32
+        } else {
+            reply_tokens
+        }
+    };
 
     let build_messages = |hist: &[serde_json::Value],
                           u_msg: &serde_json::Value,
@@ -2252,30 +2768,33 @@ fn execute_llm_chat(
                           img_res: usize,
                           extra_sys: Option<&str>|
      -> (Vec<serde_json::Value>, usize) {
-        let sys_extra_toks = extra_sys.map(estimate_tokens).unwrap_or(0);
-        let fixed_tokens =
-            estimate_tokens(SYSTEM_PROMPT) + u_tokens + img_res + sys_extra_toks + 128;
+        let mut full_system = system_prompt.to_string();
+        if is_agentic {
+            full_system.push_str(&format!(
+                "\n\nACTIVE WORKSPACE FOLDER: {}",
+                agentic_runtime.workspace_display()
+            ));
+        }
+        if let Some(extra) = extra_sys {
+            full_system.push_str("\n\n");
+            full_system.push_str(extra);
+        }
+        let fixed_tokens = estimate_tokens(&full_system) + u_tokens + img_res + 128;
         let history_budget = ctx_limit.saturating_sub(reply_tokens as usize + fixed_tokens);
         let trimmed_history = trim_history_to_budget(hist, history_budget);
         let trimmed_len = trimmed_history.len();
 
-        let mut msgs = Vec::with_capacity(trimmed_len + 3);
+        let mut msgs = Vec::with_capacity(trimmed_len + 2);
         msgs.push(serde_json::json!({
             "role": "system",
-            "content": SYSTEM_PROMPT
+            "content": full_system
         }));
-        if let Some(extra) = extra_sys {
-            msgs.push(serde_json::json!({
-                "role": "system",
-                "content": extra
-            }));
-        }
         msgs.extend(trimmed_history);
         msgs.push(u_msg.clone());
         (msgs, trimmed_len)
     };
 
-    let (messages, trimmed_len) =
+    let (mut working_messages, trimmed_len) =
         build_messages(history, &user_msg, user_tokens, image_reserve, None);
 
     let model_name = active_model_label
@@ -2285,24 +2804,56 @@ fn execute_llm_chat(
 
     let chat_url = format!("{llm_base_url}/v1/chat/completions");
     let mut gen_started = Instant::now();
-    let first_attempt = send_completion_request(&chat_url, &model_name, &messages, reply_tokens);
+    let first_attempt = send_completion_for_mode(
+        &chat_url,
+        &model_name,
+        &working_messages,
+        compute_reply_tokens(&working_messages),
+        is_agentic,
+        is_strata,
+        trimmed_len == 0 && history.is_empty(),
+        tools_schema.as_deref(),
+    );
 
     // Auto-recover if prompt + history still hit context overflow (HTTP 400)
     let mut result = match first_attempt {
-        Err(CompletionError::Status(400)) if trimmed_len > 0 || !history.is_empty() => {
+        Err(CompletionError::Status(400, _)) if trimmed_len > 0 || !history.is_empty() => {
             println!("[LLM] Prompt exceeded context window; pruning older history and retrying.");
             history.clear();
             let (minimal_messages, _) =
                 build_messages(history, &user_msg, user_tokens, image_reserve, None);
-            send_completion_request(&chat_url, &model_name, &minimal_messages, reply_tokens.min(512))
+            working_messages = minimal_messages;
+            let retry_cap = if is_agentic {
+                compute_reply_tokens(&working_messages).min(4096)
+            } else {
+                compute_reply_tokens(&working_messages).min(512)
+            };
+            send_completion_for_mode(
+                &chat_url,
+                &model_name,
+                &working_messages,
+                retry_cap,
+                is_agentic,
+                is_strata,
+                true,
+                tools_schema.as_deref(),
+            )
         }
         other => other,
     };
 
     // Pass 2: Agentic screen-capture interception & anti-stalling retry (max 1 hop)
     if let Ok(ref json) = result {
+        let initial_calls = if is_agentic {
+            tool_calling::extract_tool_calls(json)
+        } else {
+            Vec::new()
+        };
         let pass1_reply = extract_reply_content(json);
-        if !screen_captured && needs_screen_capture_retry(&pass1_reply) {
+        if initial_calls.is_empty()
+            && !screen_captured
+            && needs_screen_capture_retry(&pass1_reply)
+        {
             println!(
                 "[Screen Tool] Model requested/stalled on screen inspection -> capturing screen and re-running completion..."
             );
@@ -2319,11 +2870,22 @@ fn execute_llm_chat(
 
             let (retry_messages, retry_trimmed) =
                 build_messages(history, &user_msg, user_tokens, image_reserve, Some(RETRY_SYS));
+            working_messages = retry_messages;
             gen_started = Instant::now();
-            let retry_attempt =
-                send_completion_request(&chat_url, &model_name, &retry_messages, reply_tokens);
+            let retry_attempt = send_completion_for_mode(
+                &chat_url,
+                &model_name,
+                &working_messages,
+                compute_reply_tokens(&working_messages),
+                is_agentic,
+                is_strata,
+                retry_trimmed == 0 && history.is_empty(),
+                tools_schema.as_deref(),
+            );
             result = match retry_attempt {
-                Err(CompletionError::Status(400)) if retry_trimmed > 0 || !history.is_empty() => {
+                Err(CompletionError::Status(400, _))
+                    if retry_trimmed > 0 || !history.is_empty() =>
+                {
                     println!("[LLM] Retry exceeded context window; pruning history.");
                     history.clear();
                     let (minimal_retry, _) = build_messages(
@@ -2333,15 +2895,253 @@ fn execute_llm_chat(
                         image_reserve,
                         Some(RETRY_SYS),
                     );
-                    send_completion_request(
+                    working_messages = minimal_retry;
+                    let retry_cap = if is_agentic {
+                        compute_reply_tokens(&working_messages).min(4096)
+                    } else {
+                        compute_reply_tokens(&working_messages).min(512)
+                    };
+                    send_completion_for_mode(
                         &chat_url,
                         &model_name,
-                        &minimal_retry,
-                        reply_tokens.min(512),
+                        &working_messages,
+                        retry_cap,
+                        is_agentic,
+                        is_strata,
+                        true,
+                        tools_schema.as_deref(),
                     )
                 }
                 other => other,
             };
+        }
+    }
+
+    // Pass 3: Agentic tool-calling loop with human verification for commands & deletions
+    let mut executed_tool_logs: Vec<String> = Vec::new();
+    if is_agentic {
+        const MAX_AGENTIC_TOOL_ROUNDS: usize = 36;
+        let mut length_retries = 0usize;
+        let mut unfinished_nudges = 0usize;
+        for _round in 0..MAX_AGENTIC_TOOL_ROUNDS {
+            let Ok(ref json) = result else {
+                break;
+            };
+            let calls = tool_calling::extract_tool_calls(json);
+            if calls.is_empty() {
+                let finish_reason = json
+                    .get("choices")
+                    .and_then(|c| c.get(0))
+                    .and_then(|c| c.get("finish_reason"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                let clean_text = tool_calling::strip_tool_call_tags(&strip_capture_screen_tokens(
+                    &extract_reply_content(json),
+                ));
+                let empty_text = clean_text.is_empty();
+                if empty_text && finish_reason == "length" && length_retries < 2 {
+                    length_retries += 1;
+                    let _ = event_tx.send(BackendEvent::ToolLog(
+                        "Model reached token limit while reasoning; retrying with concise thinking..."
+                            .to_string(),
+                    ));
+                    if compact_working_messages_if_needed(
+                        &mut working_messages,
+                        &user_msg,
+                        &executed_tool_logs,
+                        ctx_limit,
+                        estimate_turn_tokens,
+                    ) {
+                        let _ = event_tx.send(BackendEvent::ToolLog(
+                            "Compacted earlier tool rounds to preserve context headroom."
+                                .to_string(),
+                        ));
+                    }
+                    push_user_nudge_with_alternation(
+                        &mut working_messages,
+                        "(previous turn hit token limit)",
+                        "Please keep reasoning brief and immediately call write_file / list_files tools or provide your final answer.",
+                    );
+                    let _ = event_tx.send(BackendEvent::AssistantState {
+                        phase: "thinking".to_string(),
+                        emotion: CompanionEmotion::Thinking,
+                    });
+                    gen_started = Instant::now();
+                    result = send_completion_request(
+                        &chat_url,
+                        &model_name,
+                        &working_messages,
+                        compute_reply_tokens(&working_messages),
+                        ThinkingConfig::Effort("medium"),
+                        is_strata,
+                        tools_schema.as_deref(),
+                    )
+                    .or_else(|err| {
+                        if should_retry_thinking_fallback(&err, true) {
+                            send_completion_request(
+                                &chat_url,
+                                &model_name,
+                                &working_messages,
+                                compute_reply_tokens(&working_messages),
+                                ThinkingConfig::EnabledDefault,
+                                is_strata,
+                                tools_schema.as_deref(),
+                            )
+                        } else {
+                            Err(err)
+                        }
+                    });
+                    continue;
+                }
+                if !empty_text
+                    && looks_like_unfinished_tool_intent(&clean_text)
+                    && unfinished_nudges < 3
+                {
+                    unfinished_nudges += 1;
+                    let _ = event_tx.send(BackendEvent::ToolLog(
+                        "Model paused mid-task; continuing agentic loop...".to_string(),
+                    ));
+                    working_messages.push(serde_json::json!({
+                        "role": "assistant",
+                        "content": clean_text,
+                    }));
+                    if compact_working_messages_if_needed(
+                        &mut working_messages,
+                        &user_msg,
+                        &executed_tool_logs,
+                        ctx_limit,
+                        estimate_turn_tokens,
+                    ) {
+                        let _ = event_tx.send(BackendEvent::ToolLog(
+                            "Compacted earlier tool rounds to preserve context headroom."
+                                .to_string(),
+                        ));
+                    }
+                    push_user_nudge_with_alternation(
+                        &mut working_messages,
+                        "(continuing task)",
+                        "Execute the next tool call directly now instead of narrating it. If all files are already finished and verified, provide your final summary.",
+                    );
+                    let _ = event_tx.send(BackendEvent::AssistantState {
+                        phase: "thinking".to_string(),
+                        emotion: CompanionEmotion::Thinking,
+                    });
+                    gen_started = Instant::now();
+                    result = send_completion_for_mode(
+                        &chat_url,
+                        &model_name,
+                        &working_messages,
+                        compute_reply_tokens(&working_messages),
+                        is_agentic,
+                        is_strata,
+                        true,
+                        tools_schema.as_deref(),
+                    );
+                    continue;
+                }
+                break;
+            }
+
+            let has_truncated_call = calls.iter().any(|c| c.parse_error.is_some());
+            if has_truncated_call {
+                let _ = event_tx.send(BackendEvent::ToolLog(
+                    "Tool call exceeded single-turn output limit; retrying with modular files..."
+                        .to_string(),
+                ));
+                if compact_working_messages_if_needed(
+                    &mut working_messages,
+                    &user_msg,
+                    &executed_tool_logs,
+                    ctx_limit,
+                    estimate_turn_tokens,
+                ) {
+                    let _ = event_tx.send(BackendEvent::ToolLog(
+                        "Compacted earlier tool rounds to preserve context headroom."
+                            .to_string(),
+                    ));
+                }
+                push_user_nudge_with_alternation(
+                    &mut working_messages,
+                    "(previous tool call was truncated before completion)",
+                    "Your previous tool call was truncated before finishing its arguments. Split the solution into smaller modular files (for example: index.html, styles.css, and script.js) and write one concise complete file per tool call.",
+                );
+            } else {
+                let assistant_text = extract_reply_content(json);
+                working_messages.push(tool_calling::build_compact_assistant_tool_call_message(
+                    &assistant_text,
+                    &calls,
+                ));
+
+                for call in &calls {
+                    let _ = event_tx.send(BackendEvent::ToolLog(
+                        tool_calling::summarize_call_for_log(call),
+                    ));
+                    let report = agentic_runtime.execute_tool_call(call, event_tx);
+                    executed_tool_logs.push(report.summary_log.clone());
+                    let _ = event_tx.send(BackendEvent::ToolLog(report.summary_log));
+                    working_messages.push(tool_calling::build_tool_result_message(
+                        call,
+                        &report.tool_output,
+                    ));
+                }
+
+                if compact_working_messages_if_needed(
+                    &mut working_messages,
+                    &user_msg,
+                    &executed_tool_logs,
+                    ctx_limit,
+                    estimate_turn_tokens,
+                ) {
+                    let _ = event_tx.send(BackendEvent::ToolLog(
+                        "Compacted earlier tool rounds to preserve context headroom."
+                            .to_string(),
+                    ));
+                }
+            }
+
+            let _ = event_tx.send(BackendEvent::AssistantState {
+                phase: "thinking".to_string(),
+                emotion: CompanionEmotion::Thinking,
+            });
+            gen_started = Instant::now();
+            result = send_completion_for_mode(
+                &chat_url,
+                &model_name,
+                &working_messages,
+                compute_reply_tokens(&working_messages),
+                is_agentic,
+                is_strata,
+                true,
+                tools_schema.as_deref(),
+            );
+        }
+
+        if let Ok(ref json) = result {
+            if !tool_calling::extract_tool_calls(json).is_empty() {
+                let _ = compact_working_messages_if_needed(
+                    &mut working_messages,
+                    &user_msg,
+                    &executed_tool_logs,
+                    ctx_limit,
+                    estimate_turn_tokens,
+                );
+                push_user_nudge_with_alternation(
+                    &mut working_messages,
+                    "(tool round limit reached)",
+                    "Tool round limit reached. Stop calling tools now and provide a clear summary of all files created and any remaining work.",
+                );
+                gen_started = Instant::now();
+                result = send_completion_for_mode(
+                    &chat_url,
+                    &model_name,
+                    &working_messages,
+                    compute_reply_tokens(&working_messages),
+                    is_agentic,
+                    is_strata,
+                    true,
+                    None,
+                );
+            }
         }
     }
 
@@ -2350,12 +3150,32 @@ fn execute_llm_chat(
 
     match result {
         Ok(json) => {
-            let raw_reply = strip_capture_screen_tokens(&extract_reply_content(&json));
+            let mut raw_reply = tool_calling::strip_tool_call_tags(&strip_capture_screen_tokens(
+                &extract_reply_content(&json),
+            ));
+
+            if raw_reply.is_empty() && is_agentic && !executed_tool_logs.is_empty() {
+                raw_reply = format!(
+                    "Completed {} workspace action(s) in {}:\n- {}",
+                    executed_tool_logs.len(),
+                    agentic_runtime.workspace_display(),
+                    executed_tool_logs.join("\n- ")
+                );
+            }
 
             if raw_reply.is_empty() {
-                let _ = event_tx.send(BackendEvent::Error(
-                    "Model returned an empty response.".to_string(),
-                ));
+                let finish_reason = json
+                    .get("choices")
+                    .and_then(|c| c.get(0))
+                    .and_then(|c| c.get("finish_reason"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                let err_msg = if finish_reason == "length" {
+                    "Model reached the token/context limit while thinking or generating tool output."
+                } else {
+                    "Model returned an empty response."
+                };
+                let _ = event_tx.send(BackendEvent::Error(err_msg.to_string()));
                 let _ = event_tx.send(BackendEvent::AssistantState {
                     phase: "idle".to_string(),
                     emotion: CompanionEmotion::Idle,
@@ -2406,28 +3226,37 @@ fn execute_llm_chat(
             // Trigger native Rust TTS playback (skips internally when muted)
             audio.speak(raw_reply);
         }
-        Err(CompletionError::Status(503)) => {
-            let _ = event_tx.send(BackendEvent::Error(
-                "Model is still loading into VRAM. Please wait a moment.".to_string(),
-            ));
+        Err(CompletionError::Status(503, body)) => {
+            let detail = if body.is_empty() {
+                "Model is still loading into VRAM. Please wait a moment.".to_string()
+            } else {
+                format!("Model is still loading into VRAM ({body}).")
+            };
+            let _ = event_tx.send(BackendEvent::Error(detail));
             let _ = event_tx.send(BackendEvent::AssistantState {
                 phase: "idle".to_string(),
                 emotion: CompanionEmotion::Thinking,
             });
         }
-        Err(CompletionError::Status(400)) => {
-            let _ = event_tx.send(BackendEvent::Error(
-                "Message is too long for the model's current context window. Try shortening it or raising ctx_size in config.toml.".to_string(),
-            ));
+        Err(CompletionError::Status(400, body)) => {
+            let detail = if body.is_empty() {
+                "Message is too long or invalid for the model's current context window. Try shortening it or raising ctx_size in config.toml.".to_string()
+            } else {
+                format!("Inference server rejected request (HTTP 400): {body}")
+            };
+            let _ = event_tx.send(BackendEvent::Error(detail));
             let _ = event_tx.send(BackendEvent::AssistantState {
                 phase: "idle".to_string(),
                 emotion: CompanionEmotion::Sad,
             });
         }
-        Err(CompletionError::Status(code)) => {
-            let _ = event_tx.send(BackendEvent::Error(format!(
-                "Inference server returned HTTP {code}"
-            )));
+        Err(CompletionError::Status(code, body)) => {
+            let detail = if body.is_empty() {
+                format!("Inference server returned HTTP {code}")
+            } else {
+                format!("Inference server returned HTTP {code}: {body}")
+            };
+            let _ = event_tx.send(BackendEvent::Error(detail));
             let _ = event_tx.send(BackendEvent::AssistantState {
                 phase: "idle".to_string(),
                 emotion: CompanionEmotion::Sad,
@@ -2463,6 +3292,8 @@ fn run_backend_worker(
     active_is_strata: Arc<AtomicBool>,
     active_has_vision: Arc<AtomicBool>,
     active_model_label: Arc<Mutex<String>>,
+    agentic_mode: Arc<AtomicBool>,
+    agentic_runtime: Arc<AgenticRuntime>,
     audio: Arc<AudioEngine>,
 ) {
     let llm_base_url = cfg.llm_base_url();
@@ -2486,6 +3317,8 @@ fn run_backend_worker(
                     &active_is_strata,
                     &active_has_vision,
                     &active_model_label,
+                    &agentic_mode,
+                    &agentic_runtime,
                     &event_tx,
                     &audio,
                 );
@@ -2507,6 +3340,8 @@ fn run_backend_worker(
                     &active_is_strata,
                     &active_has_vision,
                     &active_model_label,
+                    &agentic_mode,
+                    &agentic_runtime,
                     &event_tx,
                     &audio,
                 );
@@ -2528,6 +3363,9 @@ mod tests {
         assert!(should_take_screenshot("read this window for me"));
         assert!(!should_take_screenshot("tell me a quick joke about shrimp"));
         assert!(!should_take_screenshot("what is 2 + 2?"));
+        assert!(!should_take_screenshot(
+            "Make a japanese theme website, displaying a scenery with a japanese temple"
+        ));
     }
 
     #[test]
@@ -2546,5 +3384,548 @@ mod tests {
         assert!(!needs_screen_capture_retry(
             "[attentive] Hold on while I think about that math problem."
         ));
+    }
+
+    #[test]
+    fn active_system_prompt_matches_mode() {
+        let companion = active_system_prompt(false);
+        assert_eq!(companion, COMPANION_SYSTEM_PROMPT);
+        assert!(companion.contains("[emotion] output"));
+        assert!(companion.contains("Example: [Happy] Hi there user!"));
+        assert!(companion.contains("1 to 3 sentences"));
+        assert!(companion.contains("HEAR"));
+        assert!(companion.contains("TALK"));
+        assert!(companion.contains("SEE"));
+        assert!(companion.contains("[LIVE SCREEN DATA]"));
+        assert!(companion.contains("[CAPTURE_SCREEN]"));
+
+        let agentic = active_system_prompt(true);
+        assert_eq!(agentic, AGENTIC_SYSTEM_PROMPT);
+        assert!(agentic.starts_with("Define the reality, separate symptoms from the problem, check the facts, set the boundary."));
+        assert!(agentic.contains("SEE the user's screen"));
+        assert!(agentic.contains("[LIVE SCREEN DATA]"));
+        assert!(agentic.contains("[CAPTURE_SCREEN]"));
+        assert!(agentic.contains("SANDBOX & TOOLS"));
+    }
+
+    #[test]
+    fn build_completion_payload_sets_thinking_controls() {
+        let msgs = vec![serde_json::json!({"role": "user", "content": "hi"})];
+
+        let off = build_completion_payload("m", &msgs, 512, ThinkingConfig::Off, false, None);
+        assert_eq!(off["enable_thinking"], serde_json::json!(false));
+        assert_eq!(off["reasoning_budget_tokens"], serde_json::json!(0));
+        assert_eq!(
+            off["chat_template_kwargs"]["enable_thinking"],
+            serde_json::json!(false)
+        );
+        assert!(off.get("reasoning_effort").is_none());
+        assert!(off.get("tools").is_none());
+
+        let tools = tool_calling::agentic_tools_schema();
+        let xhigh = build_completion_payload(
+            "m",
+            &msgs,
+            4096,
+            ThinkingConfig::Effort("xhigh"),
+            false,
+            Some(&tools),
+        );
+        assert_eq!(xhigh["enable_thinking"], serde_json::json!(true));
+        assert_eq!(xhigh["temperature"], serde_json::json!(0.2));
+        assert_eq!(xhigh["reasoning_effort"], serde_json::json!("xhigh"));
+        assert_eq!(xhigh["reasoning_budget_tokens"], serde_json::json!(1024));
+        assert_eq!(
+            xhigh["reasoning_budget_message"],
+            serde_json::json!(
+                "\nConclude reasoning now and output the tool call or final answer.\n"
+            )
+        );
+        assert_eq!(
+            xhigh["chat_template_kwargs"]["enable_thinking"],
+            serde_json::json!(true)
+        );
+        assert_eq!(
+            xhigh["chat_template_kwargs"]["reasoning_effort"],
+            serde_json::json!("xhigh")
+        );
+        assert_eq!(xhigh["tool_choice"], serde_json::json!("auto"));
+        assert_eq!(xhigh["tools"].as_array().unwrap().len(), 6);
+
+        let high_strata = build_completion_payload(
+            "m",
+            &msgs,
+            2048,
+            ThinkingConfig::Effort("high"),
+            true,
+            None,
+        );
+        assert_eq!(high_strata["enable_thinking"], serde_json::json!(true));
+        assert_eq!(high_strata["reasoning_effort"], serde_json::json!("high"));
+        assert!(high_strata.get("reasoning_budget_tokens").is_none());
+        assert_eq!(
+            high_strata["chat_template_kwargs"]["reasoning_effort"],
+            serde_json::json!("high")
+        );
+    }
+
+    #[test]
+    fn screenshot_triggers_ignore_game_screen_phrases_but_catch_visual_queries() {
+        assert!(!should_take_screenshot(
+            "make a japanese temple with a torii gate game in HTML5. Put sakura petals falling as particles, and let me move around in it with wasd. By pressing shift, my mouse will lock to the middle of my screen, and move my POV. Pressing shift again, and my mouse will be free, something like that. Remember, use HTML5"
+        ));
+        assert!(!should_take_screenshot("make a full screen canvas game on desktop"));
+        assert!(should_take_screenshot("what is on my screen?"));
+        assert!(should_take_screenshot("take a screenshot"));
+        assert!(should_take_screenshot("look at my screen"));
+        assert!(should_take_screenshot("can you see this error"));
+    }
+
+    #[test]
+    fn multimodal_message_token_estimate_ignores_base64_blob() {
+        let fake_b64 = "A".repeat(200_000);
+        let msg = serde_json::json!({
+            "role": "user",
+            "content": [
+                { "type": "text", "text": "describe this" },
+                { "type": "image_url", "image_url": { "url": format!("data:image/jpeg;base64,{fake_b64}") } }
+            ]
+        });
+        let est = estimate_message_tokens(&msg);
+        assert!(
+            est < 2000,
+            "Expected image message estimate < 2000 tokens, got {est}"
+        );
+        assert!(est >= 1024, "Expected image reserve in estimate, got {est}");
+    }
+
+    #[test]
+    fn think_budget_never_starves_max_tokens() {
+        assert!(compute_think_budget(512) < 512);
+        assert!(compute_think_budget(1024) < 1024);
+        assert_eq!(compute_think_budget(4096), 1024);
+        assert_eq!(compute_think_budget(15000), 2048);
+
+        let msgs = vec![serde_json::json!({"role": "user", "content": "hi"})];
+        let payload = build_completion_payload(
+            "m",
+            &msgs,
+            512,
+            ThinkingConfig::Effort("xhigh"),
+            false,
+            None,
+        );
+        let budget = payload["reasoning_budget_tokens"].as_u64().unwrap();
+        assert!(budget < 512, "think_budget {budget} must stay below 512");
+    }
+
+    #[test]
+    fn strip_think_blocks_removes_reasoning_tags() {
+        assert_eq!(
+            strip_think_blocks("<think>step 1\nstep 2</think>\n\n[Happy] Hello!"),
+            "[Happy] Hello!"
+        );
+        assert_eq!(
+            strip_think_blocks("[Happy] Normal answer without tags."),
+            "[Happy] Normal answer without tags."
+        );
+        assert_eq!(
+            strip_think_blocks("Prefix <think>hidden</think> suffix"),
+            "Prefix  suffix"
+        );
+    }
+
+    #[test]
+    fn request_timeout_for_thinking_keeps_chat_timeout_and_disables_agentic_timeout() {
+        assert_eq!(
+            request_timeout_for_thinking(ThinkingConfig::Off),
+            Some(Duration::from_secs(180))
+        );
+        assert_eq!(
+            request_timeout_for_thinking(ThinkingConfig::OffMinimal),
+            Some(Duration::from_secs(180))
+        );
+        assert_eq!(
+            request_timeout_for_thinking(ThinkingConfig::Effort("xhigh")),
+            None
+        );
+        assert_eq!(
+            request_timeout_for_thinking(ThinkingConfig::Effort("high")),
+            None
+        );
+        assert_eq!(
+            request_timeout_for_thinking(ThinkingConfig::EnabledDefault),
+            None
+        );
+    }
+
+    fn run_live_agentic_prompt_in_workspace(
+        workspace_dir: &Path,
+        use_custom_workspace: bool,
+        prompt: &str,
+    ) -> (Option<String>, Vec<String>, Vec<(String, String)>) {
+        struct ServerGuard(Option<Child>);
+        impl Drop for ServerGuard {
+            fn drop(&mut self) {
+                if let Some(mut child) = self.0.take() {
+                    let pid = child.id();
+                    #[cfg(windows)]
+                    {
+                        let mut tk = Command::new("taskkill");
+                        tk.args(["/F", "/T", "/PID", &pid.to_string()]);
+                        tk.creation_flags(CREATE_NO_WINDOW);
+                        let _ = tk.output();
+                    }
+                    let _ = child.kill();
+                    let _ = child.wait();
+                }
+            }
+        }
+
+        let cfg = RuntimeConfig::load();
+        let base_url = cfg.llm_base_url();
+        let health_url = format!("{base_url}/health");
+
+        let mut _server_guard = ServerGuard(None);
+        let already_up = ureq::get(&health_url)
+            .timeout(Duration::from_secs(2))
+            .call()
+            .is_ok();
+
+        if !already_up {
+            let installed = models::scan_local_models(&cfg.models_dir);
+            let gguf = installed
+                .iter()
+                .find(|m| m.format == ModelFormat::Gguf)
+                .expect("At least one local GGUF model must be installed in runtime/models");
+            println!("[LIVE TEST] Starting llama-server with {:?}", gguf.path);
+            let mut cmd = Command::new(&cfg.llama_server_bin);
+            cmd.arg("-m").arg(&gguf.path);
+            if let Some(mmproj) = &cfg.mmproj_path {
+                cmd.arg("--mmproj").arg(mmproj);
+            }
+            cmd.args([
+                "--host",
+                &cfg.host,
+                "--port",
+                &cfg.port.to_string(),
+                "-ngl",
+                "99",
+                "-fa",
+                "on",
+                "-ctk",
+                "q8_0",
+                "-ctv",
+                "q8_0",
+                "-c",
+                "16384",
+                "--parallel",
+                "1",
+            ])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+            if let Some(bin_dir) = cfg.llama_server_bin.parent() {
+                cmd.current_dir(bin_dir);
+            }
+            #[cfg(windows)]
+            cmd.creation_flags(CREATE_NO_WINDOW);
+
+            let child = cmd.spawn().expect("Failed to spawn llama-server for live test");
+            _server_guard.0 = Some(child);
+
+            let start = Instant::now();
+            loop {
+                if ureq::get(&health_url)
+                    .timeout(Duration::from_secs(2))
+                    .call()
+                    .is_ok()
+                {
+                    break;
+                }
+                assert!(
+                    start.elapsed() < Duration::from_secs(90),
+                    "Timed out waiting 90s for llama-server /health"
+                );
+                thread::sleep(Duration::from_millis(500));
+            }
+            println!(
+                "[LIVE TEST] llama-server ready in {:.1}s",
+                start.elapsed().as_secs_f32()
+            );
+        }
+
+        let n_ctx = http_get_json_resilient(&format!("{base_url}/props"), 3)
+            .ok()
+            .and_then(|p| {
+                p.get("default_generation_settings")
+                    .and_then(|d| d.get("n_ctx"))
+                    .and_then(|v| v.as_u64())
+            })
+            .unwrap_or(16384) as u32;
+
+        let runtime = Arc::new(AgenticRuntime::new(cfg.root_dir.join("sandbox")));
+        if use_custom_workspace {
+            fs::create_dir_all(workspace_dir).expect("Failed to create custom workspace dir");
+            runtime
+                .set_workspace_folder(workspace_dir.to_path_buf())
+                .expect("Failed to set custom workspace folder");
+            assert!(runtime.has_custom_workspace());
+        } else {
+            let _ = runtime.set_workspace_folder(workspace_dir.to_path_buf());
+        }
+
+        let (cmd_tx, _cmd_rx) = channel::<BackendCommand>();
+        let (event_tx, event_rx) = channel::<BackendEvent>();
+        let voice_muted = Arc::new(AtomicBool::new(true));
+        let audio = Arc::new(AudioEngine::new(
+            cfg.clone(),
+            cmd_tx,
+            event_tx.clone(),
+            voice_muted,
+        ));
+
+        let done = Arc::new(AtomicBool::new(false));
+        let done_reader = Arc::clone(&done);
+        let rt_for_events = Arc::clone(&runtime);
+        let listener = thread::spawn(move || {
+            let mut final_reply: Option<String> = None;
+            let mut errors: Vec<String> = Vec::new();
+            loop {
+                match event_rx.recv_timeout(Duration::from_millis(200)) {
+                    Ok(ev) => match ev {
+                        BackendEvent::ApprovalRequested(req) => {
+                            println!(
+                                "[LIVE TEST] Auto-allowing {}: {}",
+                                req.tool_name, req.command
+                            );
+                            rt_for_events
+                                .approval_gate()
+                                .respond(req.id, ApprovalDecision::Allow);
+                        }
+                        BackendEvent::ToolLog(log) => println!("[LIVE TEST][ToolLog] {log}"),
+                        BackendEvent::AssistantMessage {
+                            text,
+                            tokens_per_sec,
+                            ..
+                        } => {
+                            println!(
+                                "[LIVE TEST][AssistantMessage] tps={tokens_per_sec:?}, len={}",
+                                text.len()
+                            );
+                            final_reply = Some(text);
+                        }
+                        BackendEvent::Error(err) => {
+                            println!("[LIVE TEST][Error] {err}");
+                            errors.push(err);
+                        }
+                        _ => {}
+                    },
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                        if done_reader.load(Ordering::SeqCst) {
+                            break;
+                        }
+                    }
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                }
+            }
+            (final_reply, errors)
+        });
+
+        let active_ctx_size = Arc::new(AtomicU32::new(n_ctx));
+        let active_is_strata = Arc::new(AtomicBool::new(false));
+        let active_has_vision = Arc::new(AtomicBool::new(cfg.mmproj_path.is_some()));
+        let active_model_label = Arc::new(Mutex::new("Ternary-Bonsai-2.5-27B-Q2_0".to_string()));
+        let agentic_mode = Arc::new(AtomicBool::new(true));
+        let mut history = Vec::new();
+
+        execute_llm_chat(
+            &base_url,
+            &cfg.cache_dir,
+            &mut history,
+            prompt,
+            false,
+            cfg.max_tokens,
+            &active_ctx_size,
+            &active_is_strata,
+            &active_has_vision,
+            &active_model_label,
+            &agentic_mode,
+            &runtime,
+            &event_tx,
+            &audio,
+        );
+
+        done.store(true, Ordering::SeqCst);
+        audio.shutdown();
+        runtime.shutdown();
+        drop(event_tx);
+
+        let (final_reply, errors) = listener.join().unwrap();
+        let mut files = Vec::new();
+        if let Ok(entries) = fs::read_dir(workspace_dir) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if p.is_file() {
+                    let name = p
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("")
+                        .to_string();
+                    let body = fs::read_to_string(&p).unwrap_or_default();
+                    println!(
+                        "[LIVE TEST] Workspace file: {:?} ({} bytes)",
+                        p,
+                        body.len()
+                    );
+                    files.push((name, body));
+                }
+            }
+        }
+        (final_reply, errors, files)
+    }
+
+    #[test]
+    #[ignore]
+    fn agentic_live_japanese_website_prompt() {
+        let cfg = RuntimeConfig::load();
+        let sandbox_dir = cfg.root_dir.join("sandbox");
+        let prompt = "Make a japanese theme website, displaying a scenery with a japanese temple, with a torii gate, and cherry blossom leaf falling particles throughout the website. Use HTML5.";
+        let (final_reply, errors, _files) =
+            run_live_agentic_prompt_in_workspace(&sandbox_dir, false, prompt);
+        assert!(errors.is_empty(), "Unexpected errors during live run: {errors:?}");
+        let reply = final_reply.expect("Expected a non-empty AssistantMessage from live LLM");
+        assert!(!reply.trim().is_empty());
+        println!(
+            "[LIVE TEST] Final reply preview:\n{}",
+            &reply[..reply.len().min(800)]
+        );
+    }
+
+    #[test]
+    fn unfinished_tool_intent_detects_narration_and_ignores_final_summaries() {
+        assert!(looks_like_unfinished_tool_intent(
+            "The read output is being truncated in my view. Let me verify the file with the command tool:"
+        ));
+        assert!(looks_like_unfinished_tool_intent(
+            "Let me do a final review of the complete script to make sure everything is consistent."
+        ));
+        assert!(looks_like_unfinished_tool_intent(
+            "Now let me write styles.css."
+        ));
+        assert!(!looks_like_unfinished_tool_intent(
+            "Done! I created index.html, styles.css, and script.js inside your workspace folder. Open index.html in a browser and press Shift to lock your mouse."
+        ));
+        assert!(!looks_like_unfinished_tool_intent(""));
+    }
+
+    #[test]
+    fn compact_working_messages_preserves_role_alternation_and_shrinks_tokens() {
+        let base_user = serde_json::json!({
+            "role": "user",
+            "content": "Build a Japanese temple game"
+        });
+        let big_code = "console.log('sakura');\n".repeat(300);
+        let mut msgs = vec![
+            serde_json::json!({"role": "system", "content": "System prompt"}),
+            base_user.clone(),
+            serde_json::json!({
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "write_file", "arguments": serde_json::json!({"path": "a.js", "content": big_code}).to_string()}}]
+            }),
+            serde_json::json!({"role": "tool", "tool_call_id": "c1", "name": "write_file", "content": "Wrote a.js"}),
+            serde_json::json!({
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [{"id": "c2", "type": "function", "function": {"name": "write_file", "arguments": serde_json::json!({"path": "b.js", "content": big_code}).to_string()}}]
+            }),
+            serde_json::json!({"role": "tool", "tool_call_id": "c2", "name": "write_file", "content": "Wrote b.js"}),
+            serde_json::json!({
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [{"id": "c3", "type": "function", "function": {"name": "list_files", "arguments": "{}"}}]
+            }),
+            serde_json::json!({"role": "tool", "tool_call_id": "c3", "name": "list_files", "content": "a.js\nb.js"}),
+        ];
+        let logs = vec![
+            "Wrote a.js".to_string(),
+            "Wrote b.js".to_string(),
+            "Listed workspace directory: .".to_string(),
+        ];
+        let est = |m: &[serde_json::Value]| m.iter().map(estimate_message_tokens).sum::<usize>();
+        let before = est(&msgs);
+        assert!(compact_working_messages_if_needed(&mut msgs, &base_user, &logs, 4096, est));
+        let after = est(&msgs);
+        assert!(after < before, "Expected compacted tokens {after} < {before}");
+        assert_eq!(msgs[0]["role"], "system");
+        assert_eq!(msgs[1]["role"], "user");
+        let user_text = msgs[1]["content"].as_str().unwrap();
+        assert!(user_text.contains("Build a Japanese temple game"));
+        assert!(user_text.contains("Wrote b.js"));
+        if msgs.len() > 2 {
+            assert_eq!(msgs[2]["role"], "assistant");
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn agentic_live_japanese_temple_game_custom_folder() {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis();
+        let custom_dir = std::env::temp_dir().join(format!("shrimp_temple_game_{unique}"));
+        let prompt = "make a japanese temple with a torii gate game in HTML5. Put sakura petals falling as particles, and let me move around in it with wasd. By pressing shift, my mouse will lock to the middle of my screen, and move my POV. Pressing shift again, and my mouse will be free, something like that. Remember, use HTML5";
+
+        let (final_reply, errors, files) =
+            run_live_agentic_prompt_in_workspace(&custom_dir, true, prompt);
+        let combined_source = files
+            .iter()
+            .map(|(_, body)| body.to_ascii_lowercase())
+            .collect::<Vec<_>>()
+            .join("\n");
+        let file_names: Vec<String> = files.iter().map(|(n, _)| n.clone()).collect();
+        let _ = fs::remove_dir_all(&custom_dir);
+
+        assert!(errors.is_empty(), "Unexpected errors during live run: {errors:?}");
+        let reply = final_reply.expect("Expected a non-empty AssistantMessage from live LLM");
+        assert!(!reply.trim().is_empty());
+        assert!(
+            !looks_like_unfinished_tool_intent(&reply),
+            "Final assistant reply looks unfinished/stalled mid-task: {reply}"
+        );
+        assert!(
+            !combined_source.contains("[written:"),
+            "Generated file contained placeholder summary text instead of source code"
+        );
+        for (name, body) in &files {
+            if name.ends_with(".css") || name.ends_with(".js") {
+                assert!(
+                    body.len() > 100,
+                    "Expected non-trivial content for {name}, got {} bytes: {body:?}",
+                    body.len()
+                );
+            }
+        }
+        assert!(
+            file_names.iter().any(|n| n.ends_with(".html")),
+            "Expected at least one .html file in custom workspace, got {file_names:?}"
+        );
+        assert!(
+            combined_source.contains("torii") || combined_source.contains("temple"),
+            "Expected torii/temple scenery in generated files {file_names:?}"
+        );
+        assert!(
+            combined_source.contains("sakura") || combined_source.contains("petal") || combined_source.contains("blossom"),
+            "Expected sakura petal particles in generated files {file_names:?}"
+        );
+        assert!(
+            combined_source.contains("requestpointerlock") || combined_source.contains("pointerlock"),
+            "Expected pointer lock Shift toggle in generated files {file_names:?}"
+        );
+        println!(
+            "[LIVE TEST] Final reply preview:\n{}",
+            &reply[..reply.len().min(800)]
+        );
     }
 }

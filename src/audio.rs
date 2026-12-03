@@ -81,13 +81,17 @@ impl AudioEngine {
 
     pub fn toggle_mic(&self) -> bool {
         let next = !self.mic_active.load(Ordering::SeqCst);
-        self.mic_active.store(next, Ordering::SeqCst);
+        self.set_mic_active(next);
+        next
+    }
+
+    pub fn set_mic_active(&self, active: bool) {
+        self.mic_active.store(active, Ordering::SeqCst);
         let _ = self.event_tx.send(BackendEvent::ServerStatus {
             connected: true,
-            mic_active: next,
+            mic_active: active,
             bot_is_talking: self.bot_is_talking.load(Ordering::Relaxed),
         });
-        next
     }
 
     pub fn speak(&self, raw_reply: String) {

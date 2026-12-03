@@ -78,7 +78,7 @@ impl ChatWindow {
 
                         // Upper-left tokens/sec badge
                         let (tps_text, tps_color) = if let Some(tps) = tokens_per_sec {
-                            (format!("{tps:.1} t/s"), t.accent)
+                            (format!("{tps:.1} t/s"), t.text_primary)
                         } else {
                             ("--.- t/s".to_string(), t.text_muted)
                         };
@@ -131,10 +131,12 @@ impl ChatWindow {
 
                         // Header buttons
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let idle_btn_bg = ui.visuals().widgets.inactive.weak_bg_fill;
+
                             // Close button
                             let close_btn = egui::Button::new(
                                 egui::RichText::new("✕")
-                                    .color(t.text_secondary)
+                                    .color(theme::text_for_fill(idle_btn_bg, true))
                                     .size(11.0),
                             )
                             .rounding(t.rounding_control);
@@ -149,7 +151,7 @@ impl ChatWindow {
 
                             let size_btn = egui::Button::new(
                                 egui::RichText::new(size_label)
-                                    .color(t.text_primary)
+                                    .color(theme::text_for_fill(idle_btn_bg, false))
                                     .size(13.0)
                                     .strong(),
                             )
@@ -299,11 +301,15 @@ impl ChatWindow {
                     // C. INPUT BAR
                     ui.horizontal(|ui| {
                         ui.add_space(4.0);
+                        let idle_btn_bg = ui.visuals().widgets.inactive.weak_bg_fill;
+                        let idle_text = theme::text_for_fill(idle_btn_bg, false);
+                        let idle_muted_text = theme::text_for_fill(idle_btn_bg, true);
+                        let active_text = theme::active_text_for_fill(t.bg_active_control);
 
                         // 1. Vision Button
                         let vision_btn = egui::Button::new(
                             egui::RichText::new("Cam")
-                                .color(t.text_primary)
+                                .color(idle_text)
                                 .size(11.5),
                         )
                         .rounding(t.rounding_control);
@@ -316,19 +322,25 @@ impl ChatWindow {
                         }
 
                         // 2. Mic Button
-                        let mic_color = if is_mic_muted {
-                            t.status_muted
+                        let mic_btn = if is_mic_muted {
+                            egui::Button::new(
+                                egui::RichText::new("Mic")
+                                    .color(idle_muted_text)
+                                    .size(11.5)
+                                    .strong(),
+                            )
+                            .rounding(t.rounding_control)
                         } else {
-                            t.status_live
+                            egui::Button::new(
+                                egui::RichText::new("Mic")
+                                    .color(active_text)
+                                    .size(11.5)
+                                    .strong(),
+                            )
+                            .fill(t.bg_active_control)
+                            .stroke(t.border_active_control)
+                            .rounding(t.rounding_control)
                         };
-
-                        let mic_btn = egui::Button::new(
-                            egui::RichText::new("Mic")
-                                .color(mic_color)
-                                .size(11.5)
-                                .strong(),
-                        )
-                        .rounding(t.rounding_control);
 
                         if ui.add(mic_btn)
                             .on_hover_text(if is_mic_muted { "Turn ON Mic" } else { "Mute Mic" })
@@ -349,6 +361,10 @@ impl ChatWindow {
                                     && i.consume_key(egui::Modifiers::NONE, egui::Key::Enter)
                             });
 
+                        let input_bg = ui.visuals().extreme_bg_color;
+                        let input_text_color = theme::text_for_fill(input_bg, false);
+                        let input_hint_color = theme::text_for_fill(input_bg, true);
+
                         let text_resp = ui
                             .vertical(|ui| {
                                 ui.set_min_width(input_w);
@@ -363,8 +379,11 @@ impl ChatWindow {
                                         ui.set_max_width(inner_w);
                                         let text_edit = egui::TextEdit::multiline(&mut self.input_text)
                                             .id(input_id)
-                                            .hint_text("Type a message... (Shift+Enter for newline)")
-                                            .text_color(t.text_primary)
+                                            .hint_text(
+                                                egui::RichText::new("Type a message... (Shift+Enter for newline)")
+                                                    .color(input_hint_color),
+                                            )
+                                            .text_color(input_text_color)
                                             .desired_rows(1)
                                             .desired_width((input_w - 14.0).max(60.0));
                                         ui.add(text_edit)
@@ -376,7 +395,7 @@ impl ChatWindow {
                         // 4. Stationary Send Button
                         let send_btn = egui::Button::new(
                             egui::RichText::new("Send")
-                                .color(t.text_active_control)
+                                .color(active_text)
                                 .size(12.0)
                                 .strong(),
                         )

@@ -72,8 +72,10 @@ pub struct ThemeTokens {
     pub text_secondary: Color32,
     /// De-emphasized placeholder / timestamp text.
     pub text_muted: Color32,
-    /// High-contrast dark charcoal text for light user bubbles.
+    /// High-contrast dark charcoal text for white/light backgrounds.
     pub text_on_light: Color32,
+    /// Muted dark slate text for white/light backgrounds.
+    pub text_on_light_muted: Color32,
 
     // -------------------------------------------------------------------------
     // Status Indicators (Muted, non-neon)
@@ -121,7 +123,7 @@ impl ThemeTokens {
             bg_surface_active: Color32::from_rgba_premultiplied(58, 58, 70, 220),
             bg_user_bubble: Color32::from_rgb(52, 56, 64),
             bg_active_control: Color32::from_rgb(56, 60, 68),
-            text_active_control: Color32::from_rgb(235, 237, 240),
+            text_active_control: Color32::from_rgb(238, 238, 234),
             border_active_control: Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 30)),
 
             hairline_subtle: Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 16)),
@@ -132,10 +134,11 @@ impl ThemeTokens {
             accent: Color32::from_rgb(215, 205, 190),
             accent_subtle: Color32::from_rgba_premultiplied(215, 205, 190, 35),
 
-            text_primary: Color32::from_rgb(240, 240, 245),
-            text_secondary: Color32::from_rgb(160, 160, 172),
-            text_muted: Color32::from_rgb(115, 115, 125),
-            text_on_light: Color32::from_rgb(18, 18, 21), // #121215
+            text_primary: Color32::from_rgb(232, 232, 228),
+            text_secondary: Color32::from_rgb(214, 214, 210),
+            text_muted: Color32::from_rgb(192, 192, 188),
+            text_on_light: Color32::from_rgb(24, 24, 28), // #18181C
+            text_on_light_muted: Color32::from_rgb(72, 72, 80), // #484850
 
             status_live: Color32::from_rgb(82, 188, 122),
             status_warn: Color32::from_rgb(218, 165, 68),
@@ -155,6 +158,38 @@ impl ThemeTokens {
 /// Access the active design tokens.
 pub fn tokens() -> &'static ThemeTokens {
     THEME_TOKENS.get_or_init(ThemeTokens::smoked_mica)
+}
+
+/// Returns true when `fill` is perceptually light and requires dark text.
+pub fn is_light_color(fill: Color32) -> bool {
+    let luma = 0.299 * fill.r() as f32 + 0.587 * fill.g() as f32 + 0.114 * fill.b() as f32;
+    luma >= 140.0
+}
+
+/// Chooses dark text for white/light backgrounds and soft non-neon off-white text for dark backgrounds.
+pub fn text_for_fill(fill: Color32, muted: bool) -> Color32 {
+    let t = tokens();
+    if is_light_color(fill) {
+        if muted {
+            t.text_on_light_muted
+        } else {
+            t.text_on_light
+        }
+    } else if muted {
+        t.text_muted
+    } else {
+        t.text_primary
+    }
+}
+
+/// Chooses high-contrast text for active toggle controls based on their fill luminance.
+pub fn active_text_for_fill(fill: Color32) -> Color32 {
+    let t = tokens();
+    if is_light_color(fill) {
+        t.text_on_light
+    } else {
+        t.text_active_control
+    }
 }
 
 fn resolve_font_bytes(candidates: &[&str]) -> Option<Vec<u8>> {
@@ -273,30 +308,35 @@ pub fn apply_theme(ctx: &egui::Context) {
     // Widget visuals:
     // CRITICAL: expansion = 0.0 across all states prevents bounds jitter or hit-test region mismatch.
     visuals.widgets.noninteractive.expansion = 0.0;
+    visuals.widgets.noninteractive.weak_bg_fill = Color32::from_rgb(24, 24, 27); // #18181B
     visuals.widgets.noninteractive.bg_fill = Color32::from_rgb(24, 24, 27); // #18181B
     visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 16));
     visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, t.text_secondary);
     visuals.widgets.noninteractive.rounding = t.rounding_control;
 
     visuals.widgets.inactive.expansion = 0.0;
+    visuals.widgets.inactive.weak_bg_fill = Color32::from_rgb(35, 35, 41); // #232329
     visuals.widgets.inactive.bg_fill = Color32::from_rgb(35, 35, 41); // #232329
     visuals.widgets.inactive.bg_stroke = Stroke::NONE; // no white outlines around idle buttons
     visuals.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, t.text_primary);
     visuals.widgets.inactive.rounding = t.rounding_control;
 
     visuals.widgets.hovered.expansion = 0.0;
+    visuals.widgets.hovered.weak_bg_fill = Color32::from_rgb(44, 44, 52); // #2C2C34
     visuals.widgets.hovered.bg_fill = Color32::from_rgb(44, 44, 52); // #2C2C34
     visuals.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 28));
     visuals.widgets.hovered.fg_stroke = Stroke::new(1.0_f32, t.text_primary);
     visuals.widgets.hovered.rounding = t.rounding_control;
 
     visuals.widgets.active.expansion = 0.0;
+    visuals.widgets.active.weak_bg_fill = t.bg_surface_active;
     visuals.widgets.active.bg_fill = t.bg_surface_active;
     visuals.widgets.active.bg_stroke = Stroke::new(1.0_f32, t.accent);
     visuals.widgets.active.fg_stroke = Stroke::new(1.0_f32, t.text_primary);
     visuals.widgets.active.rounding = t.rounding_control;
 
     visuals.widgets.open.expansion = 0.0;
+    visuals.widgets.open.weak_bg_fill = Color32::from_rgb(44, 44, 52);
     visuals.widgets.open.bg_fill = Color32::from_rgb(44, 44, 52);
     visuals.widgets.open.bg_stroke = Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 28));
     visuals.widgets.open.fg_stroke = Stroke::new(1.0_f32, t.text_primary);
@@ -309,4 +349,29 @@ pub fn apply_theme(ctx: &egui::Context) {
     style.visuals = visuals;
 
     ctx.set_style(style);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn contrast_helpers_adapt_to_light_and_dark_fills() {
+        let t = tokens();
+
+        // White / light button backgrounds get dark text
+        assert!(is_light_color(Color32::WHITE));
+        assert!(is_light_color(Color32::from_gray(230)));
+        assert_eq!(text_for_fill(Color32::from_gray(230), false), t.text_on_light);
+        assert_eq!(text_for_fill(Color32::from_gray(230), true), t.text_on_light_muted);
+        assert_eq!(active_text_for_fill(Color32::WHITE), t.text_on_light);
+
+        // Dark button backgrounds get soft off-white text
+        assert!(!is_light_color(t.bg_active_control));
+        assert!(!is_light_color(t.bg_surface_subtle));
+        assert!(!is_light_color(Color32::from_gray(60)));
+        assert_eq!(text_for_fill(t.bg_surface_subtle, false), t.text_primary);
+        assert_eq!(text_for_fill(t.bg_surface_subtle, true), t.text_muted);
+        assert_eq!(active_text_for_fill(t.bg_active_control), t.text_active_control);
+    }
 }

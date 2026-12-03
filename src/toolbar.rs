@@ -9,6 +9,8 @@ pub struct ToolbarActions {
     pub toggle_chat: bool,
     pub toggle_roam: bool,
     pub toggle_models: bool,
+    pub toggle_agentic: bool,
+    pub pick_agentic_folder: bool,
     pub capture_screen: bool,
     pub toggle_always_on_top: bool,
     pub exit_app: bool,
@@ -23,7 +25,7 @@ pub struct Toolbar {
 
 impl Toolbar {
     pub fn new(screen_size: Vec2) -> Self {
-        let initial_w = 400.0_f32;
+        let initial_w = 470.0_f32;
         let default_x = ((screen_size.x - initial_w) * 0.5).max(20.0);
         let default_y = (screen_size.y - 75.0).max(20.0);
 
@@ -47,6 +49,8 @@ impl Toolbar {
         is_chat_open: bool,
         is_roaming: bool,
         is_models_open: bool,
+        is_agentic_mode: bool,
+        agentic_workspace: Option<&std::path::Path>,
         llm_status: &LlmStatus,
         active_model_name: &str,
         active_engine_label: &str,
@@ -100,20 +104,31 @@ impl Toolbar {
                             }
 
                             ui.add_space(2.0);
+                            let idle_btn_bg = ui.visuals().widgets.inactive.weak_bg_fill;
+                            let idle_text = theme::text_for_fill(idle_btn_bg, false);
+                            let idle_muted_text = theme::text_for_fill(idle_btn_bg, true);
+                            let active_text = theme::active_text_for_fill(t.bg_active_control);
 
                             // 1. Mic Button (STT)
-                            let (mic_color, mic_text) = if is_mic_muted {
-                                (t.status_muted, "Mic Off")
+                            let mic_btn = if is_mic_muted {
+                                egui::Button::new(
+                                    egui::RichText::new("Mic Off")
+                                        .color(idle_muted_text)
+                                        .size(11.5)
+                                        .strong(),
+                                )
+                                .rounding(t.rounding_control)
                             } else {
-                                (t.status_live, "Mic Live")
+                                egui::Button::new(
+                                    egui::RichText::new("Mic Live")
+                                        .color(active_text)
+                                        .size(11.5)
+                                        .strong(),
+                                )
+                                .fill(t.bg_active_control)
+                                .stroke(t.border_active_control)
+                                .rounding(t.rounding_control)
                             };
-                            let mic_btn = egui::Button::new(
-                                egui::RichText::new(mic_text)
-                                    .color(mic_color)
-                                    .size(11.5)
-                                    .strong(),
-                            )
-                            .rounding(t.rounding_control);
 
                             if ui.add(mic_btn)
                                 .on_hover_text(if is_mic_muted { "Turn ON Mic (Whisper STT)" } else { "Mute Mic (Whisper STT)" })
@@ -124,9 +139,9 @@ impl Toolbar {
 
                             // 2. Voice Button
                             let (voice_color, voice_text) = if is_voice_muted {
-                                (t.text_muted, "Voice Off")
+                                (idle_muted_text, "Voice Off")
                             } else {
-                                (t.text_primary, "Voice")
+                                (idle_text, "Voice")
                             };
                             let voice_btn = egui::Button::new(
                                 egui::RichText::new(voice_text)
@@ -147,7 +162,7 @@ impl Toolbar {
                             let chat_btn = if is_chat_open {
                                 egui::Button::new(
                                     egui::RichText::new("Chat")
-                                        .color(t.text_active_control)
+                                        .color(active_text)
                                         .size(11.5)
                                         .strong(),
                                 )
@@ -157,7 +172,7 @@ impl Toolbar {
                             } else {
                                 egui::Button::new(
                                     egui::RichText::new("Chat")
-                                        .color(t.text_primary)
+                                        .color(idle_text)
                                         .size(11.5)
                                         .strong(),
                                 )
@@ -173,9 +188,9 @@ impl Toolbar {
 
                             // 4. Roaming Button
                             let (roam_text, roam_color) = if is_roaming {
-                                ("Roam", t.text_primary)
+                                ("Roam", idle_text)
                             } else {
-                                ("Parked", t.text_muted)
+                                ("Parked", idle_muted_text)
                             };
                             let roam_btn = egui::Button::new(
                                 egui::RichText::new(roam_text)
@@ -194,7 +209,7 @@ impl Toolbar {
                             // 5. Vision / Screen Button
                             let vision_btn = egui::Button::new(
                                 egui::RichText::new("Vision")
-                                    .color(t.text_primary)
+                                    .color(idle_text)
                                     .size(11.5),
                             )
                             .rounding(t.rounding_control);
@@ -215,7 +230,7 @@ impl Toolbar {
                             let model_btn = if is_models_open {
                                 egui::Button::new(
                                     egui::RichText::new("   Model")
-                                        .color(t.text_active_control)
+                                        .color(active_text)
                                         .size(11.5)
                                         .strong(),
                                 )
@@ -225,7 +240,7 @@ impl Toolbar {
                             } else {
                                 egui::Button::new(
                                     egui::RichText::new("   Model")
-                                        .color(t.text_primary)
+                                        .color(idle_text)
                                         .size(11.5)
                                         .strong(),
                                 )
@@ -248,18 +263,91 @@ impl Toolbar {
                                 actions.toggle_models = true;
                             }
 
-                            // 7. Always-on-top Pin Button
-                            let pin_color = if is_always_on_top {
-                                t.accent
+                            // 7. Agentic Mode Toggle Button
+                            let agentic_btn = if is_agentic_mode {
+                                egui::Button::new(
+                                    egui::RichText::new("Agentic")
+                                        .color(active_text)
+                                        .size(11.5)
+                                        .strong(),
+                                )
+                                .fill(t.bg_active_control)
+                                .stroke(t.border_active_control)
+                                .rounding(t.rounding_control)
                             } else {
-                                t.text_muted
+                                egui::Button::new(
+                                    egui::RichText::new("Agentic")
+                                        .color(idle_muted_text)
+                                        .size(11.5)
+                                        .strong(),
+                                )
+                                .rounding(t.rounding_control)
                             };
-                            let pin_btn = egui::Button::new(
-                                egui::RichText::new("Pin")
-                                    .color(pin_color)
-                                    .size(11.5),
-                            )
-                            .rounding(t.rounding_control);
+
+                            if ui.add(agentic_btn)
+                                .on_hover_text(if is_agentic_mode {
+                                    "Disable Agentic Mode (Thinking Off · Shrimp Companion)"
+                                } else {
+                                    "Enable Agentic Mode (Thinking High/XHigh · Structured Problem Solving)"
+                                })
+                                .clicked()
+                            {
+                                actions.toggle_agentic = true;
+                            }
+
+                            if is_agentic_mode {
+                                let folder_btn = if agentic_workspace.is_some() {
+                                    egui::Button::new(
+                                        egui::RichText::new("+")
+                                            .color(active_text)
+                                            .size(12.5)
+                                            .strong(),
+                                    )
+                                    .fill(t.bg_active_control)
+                                    .stroke(t.border_active_control)
+                                    .rounding(t.rounding_control)
+                                } else {
+                                    egui::Button::new(
+                                        egui::RichText::new("+")
+                                            .color(idle_text)
+                                            .size(12.5)
+                                            .strong(),
+                                    )
+                                    .rounding(t.rounding_control)
+                                };
+
+                                let folder_hint = match agentic_workspace {
+                                    Some(folder) => format!(
+                                        "Change Agentic Folder\nActive: {}\n(Full write, edit, delete & create rights)",
+                                        folder.display()
+                                    ),
+                                    None => "Choose Agentic Workspace Folder\n(Grant write, edit, delete & create rights)"
+                                        .to_string(),
+                                };
+
+                                if ui.add(folder_btn).on_hover_text(folder_hint).clicked() {
+                                    actions.pick_agentic_folder = true;
+                                }
+                            }
+
+                            // 8. Always-on-top Pin Button
+                            let pin_btn = if is_always_on_top {
+                                egui::Button::new(
+                                    egui::RichText::new("Pin")
+                                        .color(active_text)
+                                        .size(11.5),
+                                )
+                                .fill(t.bg_active_control)
+                                .stroke(t.border_active_control)
+                                .rounding(t.rounding_control)
+                            } else {
+                                egui::Button::new(
+                                    egui::RichText::new("Pin")
+                                        .color(idle_muted_text)
+                                        .size(11.5),
+                                )
+                                .rounding(t.rounding_control)
+                            };
 
                             if ui.add(pin_btn)
                                 .on_hover_text(if is_always_on_top { "Unpin Window" } else { "Pin Always On Top" })
@@ -268,10 +356,10 @@ impl Toolbar {
                                 actions.toggle_always_on_top = true;
                             }
 
-                            // 7. Exit Button
+                            // 9. Exit Button
                             let exit_btn = egui::Button::new(
                                 egui::RichText::new("✕")
-                                    .color(t.status_muted)
+                                    .color(idle_text)
                                     .size(11.5),
                             )
                             .rounding(t.rounding_control);
