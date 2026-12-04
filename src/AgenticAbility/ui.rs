@@ -74,7 +74,7 @@ pub fn draw_approval_modal(ctx: &egui::Context, req: &ApprovalRequest) -> (Optio
 
                     // Command preview box
                     egui::Frame::none()
-                        .fill(t.bg_surface_subtle)
+                        .fill(t.bg_code_body)
                         .stroke(t.hairline_subtle)
                         .rounding(t.rounding_control)
                         .inner_margin(egui::Margin::symmetric(8.0, 6.0))
@@ -146,5 +146,7 @@ pub fn draw_approval_modal(ctx: &egui::Context, req: &ApprovalRequest) -> (Optio
                 });
         });
 
-    (decision, area_resp.response.rect)
+    let modal_rect = area_resp.response.rect;
+    theme::draw_top_specular_sheen(&ctx.layer_painter(area_resp.response.layer_id), modal_rect, 14.0);
+    (decision, modal_rect)
 }

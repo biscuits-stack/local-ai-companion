@@ -131,6 +131,7 @@ pub enum BackendCommand {
     SendMessage { text: String, force_screenshot: bool },
     ToggleMic,
     CaptureScreen { prompt: Option<String> },
+    ClearHistory,
 }
 
 #[derive(Debug, Clone)]
@@ -183,6 +184,7 @@ pub struct BackendHandle {
     pub llm_status: Arc<Mutex<LlmStatus>>,
     voice_muted: Arc<AtomicBool>,
     agentic_mode: Arc<AtomicBool>,
+    cancel_requested: Arc<AtomicBool>,
     agentic_runtime: Arc<AgenticRuntime>,
     audio: Arc<AudioEngine>,
     llama_child: Arc<Mutex<Option<Child>>>,
@@ -203,6 +205,7 @@ impl BackendHandle {
         let active_model_label = Arc::new(Mutex::new("Ternary-Bonsai-2.5-27B-Q2_0".to_string()));
         let voice_muted = Arc::new(AtomicBool::new(false));
         let agentic_mode = Arc::new(AtomicBool::new(false));
+        let cancel_requested = Arc::new(AtomicBool::new(false));
         let agentic_runtime = Arc::new(AgenticRuntime::new(cfg.root_dir.join("sandbox")));
         let llama_child = Arc::new(Mutex::new(None));
         let we_spawned_llama = Arc::new(AtomicBool::new(false));
@@ -252,6 +255,7 @@ impl BackendHandle {
             let active_vision_ref = active_has_vision.clone();
             let active_label_ref = active_model_label.clone();
             let agentic_ref = agentic_mode.clone();
+            let cancel_ref = cancel_requested.clone();
             let runtime_ref = agentic_runtime.clone();
             let audio_ref = audio.clone();
             thread::spawn(move || {
@@ -264,6 +268,7 @@ impl BackendHandle {
                     active_vision_ref,
                     active_label_ref,
                     agentic_ref,
+                    cancel_ref,
                     runtime_ref,
                     audio_ref,
                 );
@@ -279,6 +284,7 @@ impl BackendHandle {
             llm_status,
             voice_muted,
             agentic_mode,
+            cancel_requested,
             agentic_runtime,
             audio,
             llama_child,
@@ -326,6 +332,7 @@ impl BackendHandle {
     }
 
     pub fn send_message(&self, text: String, force_screenshot: bool) {
+        self.cancel_requested.store(false, Ordering::SeqCst);
         let _ = self.cmd_sender.send(BackendCommand::SendMessage {
             text,
             force_screenshot,
@@ -338,7 +345,17 @@ impl BackendHandle {
 
     #[allow(dead_code)]
     pub fn capture_screen(&self, prompt: Option<String>) {
+        self.cancel_requested.store(false, Ordering::SeqCst);
         let _ = self.cmd_sender.send(BackendCommand::CaptureScreen { prompt });
+    }
+
+    pub fn clear_history(&self) {
+        let _ = self.cmd_sender.send(BackendCommand::ClearHistory);
+    }
+
+    pub fn cancel_generation(&self) {
+        self.cancel_requested.store(true, Ordering::SeqCst);
+        self.agentic_runtime.shutdown();
     }
 
     pub fn switch_model(&self, model_path: PathBuf) {
@@ -2697,6 +2714,7 @@ fn execute_llm_chat(
     active_has_vision: &Arc<AtomicBool>,
     active_model_label: &Arc<Mutex<String>>,
     agentic_mode: &Arc<AtomicBool>,
+    cancel_requested: &AtomicBool,
     agentic_runtime: &Arc<AgenticRuntime>,
     event_tx: &Sender<BackendEvent>,
     audio: &Arc<AudioEngine>,
@@ -2842,6 +2860,14 @@ fn execute_llm_chat(
         other => other,
     };
 
+    if cancel_requested.load(Ordering::Relaxed) {
+        let _ = event_tx.send(BackendEvent::AssistantState {
+            phase: "idle".to_string(),
+            emotion: CompanionEmotion::Idle,
+        });
+        return;
+    }
+
     // Pass 2: Agentic screen-capture interception & anti-stalling retry (max 1 hop)
     if let Ok(ref json) = result {
         let initial_calls = if is_agentic {
@@ -2924,6 +2950,9 @@ fn execute_llm_chat(
         let mut length_retries = 0usize;
         let mut unfinished_nudges = 0usize;
         for _round in 0..MAX_AGENTIC_TOOL_ROUNDS {
+            if cancel_requested.load(Ordering::Relaxed) {
+                break;
+            }
             let Ok(ref json) = result else {
                 break;
             };
@@ -3073,6 +3102,9 @@ fn execute_llm_chat(
                 ));
 
                 for call in &calls {
+                    if cancel_requested.load(Ordering::Relaxed) {
+                        break;
+                    }
                     let _ = event_tx.send(BackendEvent::ToolLog(
                         tool_calling::summarize_call_for_log(call),
                     ));
@@ -3083,6 +3115,10 @@ fn execute_llm_chat(
                         call,
                         &report.tool_output,
                     ));
+                }
+
+                if cancel_requested.load(Ordering::Relaxed) {
+                    break;
                 }
 
                 if compact_working_messages_if_needed(
@@ -3143,6 +3179,14 @@ fn execute_llm_chat(
                 );
             }
         }
+    }
+
+    if cancel_requested.load(Ordering::Relaxed) {
+        let _ = event_tx.send(BackendEvent::AssistantState {
+            phase: "idle".to_string(),
+            emotion: CompanionEmotion::Idle,
+        });
+        return;
     }
 
     let _ = screen_captured;
@@ -3293,6 +3337,7 @@ fn run_backend_worker(
     active_has_vision: Arc<AtomicBool>,
     active_model_label: Arc<Mutex<String>>,
     agentic_mode: Arc<AtomicBool>,
+    cancel_requested: Arc<AtomicBool>,
     agentic_runtime: Arc<AgenticRuntime>,
     audio: Arc<AudioEngine>,
 ) {
@@ -3318,6 +3363,7 @@ fn run_backend_worker(
                     &active_has_vision,
                     &active_model_label,
                     &agentic_mode,
+                    &cancel_requested,
                     &agentic_runtime,
                     &event_tx,
                     &audio,
@@ -3341,10 +3387,14 @@ fn run_backend_worker(
                     &active_has_vision,
                     &active_model_label,
                     &agentic_mode,
+                    &cancel_requested,
                     &agentic_runtime,
                     &event_tx,
                     &audio,
                 );
+            }
+            BackendCommand::ClearHistory => {
+                history.clear();
             }
         }
     }
@@ -3736,6 +3786,7 @@ mod tests {
         let active_has_vision = Arc::new(AtomicBool::new(cfg.mmproj_path.is_some()));
         let active_model_label = Arc::new(Mutex::new("Ternary-Bonsai-2.5-27B-Q2_0".to_string()));
         let agentic_mode = Arc::new(AtomicBool::new(true));
+        let cancel_requested = AtomicBool::new(false);
         let mut history = Vec::new();
 
         execute_llm_chat(
@@ -3750,6 +3801,7 @@ mod tests {
             &active_has_vision,
             &active_model_label,
             &agentic_mode,
+            &cancel_requested,
             &runtime,
             &event_tx,
             &audio,

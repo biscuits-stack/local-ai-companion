@@ -50,13 +50,7 @@ impl DesktopCompanionApp {
         let chat_window = ChatWindow::new(screen_size);
         let backend = BackendHandle::new();
 
-        let initial_messages = vec![ChatMessage {
-            id: "sys_init".to_string(),
-            role: MessageRole::System,
-            text: "AI Companion Online (Kokoro TTS, Whisper STT & Screen Vision ready).".to_string(),
-            emotion: Some(CompanionEmotion::Idle),
-            timestamp: "Now".to_string(),
-        }];
+        let initial_messages = Vec::new();
 
         Self {
             companion,
@@ -192,14 +186,17 @@ impl DesktopCompanionApp {
                                 .truncate(),
                             );
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                let idle_btn_bg = ui.visuals().widgets.inactive.weak_bg_fill;
-                                let close_btn = egui::Button::new(
-                                    egui::RichText::new("✕")
-                                        .color(crate::theme::text_for_fill(idle_btn_bg, true))
-                                        .size(11.0),
+                                if crate::toolbar::draw_icon_button(
+                                    ui,
+                                    crate::toolbar::VectorIcon::Close,
+                                    false,
+                                    false,
+                                    t.text_secondary,
+                                    None,
+                                    "Close model picker",
                                 )
-                                .rounding(t.rounding_control);
-                                if ui.add(close_btn).on_hover_text("Close model picker").clicked() {
+                                .clicked()
+                                {
                                     close_clicked = true;
                                 }
                             });
@@ -532,7 +529,13 @@ impl DesktopCompanionApp {
             self.backend.download_and_switch_model(dl);
         }
 
-        area_resp.response.rect
+        let pop_rect = area_resp.response.rect;
+        crate::theme::draw_top_specular_sheen(
+            &ctx.layer_painter(area_resp.response.layer_id),
+            pop_rect,
+            14.0,
+        );
+        pop_rect
     }
 }
 
@@ -675,11 +678,11 @@ impl eframe::App for DesktopCompanionApp {
                     self.chat_window.should_scroll_to_bottom = true;
                 }
                 BackendEvent::Error(err) => {
-                    self.show_toast(format!("⚠️ {err}"), 6.0);
+                    self.show_toast(format!("⚠ {err}"), 6.0);
                     self.messages.push(ChatMessage {
                         id: format!("err_{current_time}"),
                         role: MessageRole::System,
-                        text: format!("⚠️ {err}"),
+                        text: format!("⚠ {err}"),
                         emotion: None,
                         timestamp: "Error".to_string(),
                     });
@@ -699,7 +702,7 @@ impl eframe::App for DesktopCompanionApp {
 
         // 4. Render main overlay with full transparent frame
         let frame = egui::Frame::none().fill(crate::theme::tokens().bg_transparent);
-        egui::CentralPanel::default().frame(frame).show(ctx, |ui| {
+        let toast_rect_opt = egui::CentralPanel::default().frame(frame).show(ctx, |ui| {
             // A. Draw Companion Pet
             if self.companion.draw(ui, current_time) {
                 self.is_chat_open = !self.is_chat_open;
@@ -707,34 +710,37 @@ impl eframe::App for DesktopCompanionApp {
 
             // B. Draw Chat Box if open
             if self.is_chat_open {
-                let mut on_send = None;
-                let mut on_toggle_mic = false;
-                let mut on_capture_screen = false;
-                let mut on_close = false;
-
-                self.chat_window.draw(
+                let (chat_actions, _) = self.chat_window.draw(
                     ui,
                     &self.messages,
                     self.companion.is_thinking,
                     self.is_mic_muted,
+                    self.is_agentic_mode,
                     self.last_tokens_per_sec,
-                    &mut on_send,
-                    &mut on_toggle_mic,
-                    &mut on_capture_screen,
-                    &mut on_close,
                 );
 
-                if let Some(text) = on_send {
+                if let Some(text) = chat_actions.send_message {
                     self.handle_send_message(text, false);
                 }
-                if on_toggle_mic {
+                if chat_actions.toggle_mic {
                     self.backend.toggle_mic();
                 }
-                if on_capture_screen {
+                if chat_actions.capture_screen {
                     self.show_toast("Capturing screen for AI companion...".to_string(), 3.0);
                     self.handle_send_message("What is on my screen right now?".to_string(), true);
                 }
-                if on_close {
+                if chat_actions.clear_chat {
+                    self.messages.clear();
+                    self.backend.clear_history();
+                    self.show_toast("Conversation cleared".to_string(), 2.0);
+                }
+                if chat_actions.stop_generation {
+                    self.backend.cancel_generation();
+                    self.companion.is_thinking = false;
+                    self.pending_approval = None;
+                    self.show_toast("Stopped generating".to_string(), 2.0);
+                }
+                if chat_actions.close {
                     self.is_chat_open = false;
                 }
             }
@@ -871,38 +877,43 @@ impl eframe::App for DesktopCompanionApp {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             }
 
-            // D. Minimalist Toast Notification
+            // D. Minimalist Pill Toast Notification
+            let mut active_toast_rect: Option<Rect> = None;
             if let Some(toast) = &self.toast {
                 if current_time < toast.expires_at {
                     let t = crate::theme::tokens();
                     let screen = ctx.screen_rect();
-                    let toast_w = 260.0;
-                    let toast_h = 36.0;
+                    let painter = ui.painter();
+                    let font = egui::FontId::proportional(12.0);
+                    let galley = painter.layout_no_wrap(toast.message.clone(), font, t.text_primary);
+                    let toast_w = (galley.size().x + 28.0).clamp(200.0, (screen.width() - 40.0).min(440.0));
+                    let toast_h = 32.0;
                     let toast_rect = egui::Rect::from_min_size(
-                        egui::Pos2::new((screen.width() - toast_w) * 0.5, 24.0),
+                        egui::Pos2::new((screen.width() - toast_w) * 0.5, 22.0),
                         Vec2::new(toast_w, toast_h),
                     );
+                    active_toast_rect = Some(toast_rect);
 
-                    let painter = ui.painter();
                     painter.rect(
                         toast_rect,
-                        t.rounding_control,
-                        t.bg_surface_elevated,
+                        egui::Rounding::same(999.0),
+                        t.bg_surface,
                         t.hairline_border,
                     );
-
-                    painter.text(
-                        toast_rect.center(),
-                        egui::Align2::CENTER_CENTER,
-                        &toast.message,
-                        egui::FontId::proportional(12.0),
+                    crate::theme::draw_top_specular_sheen(painter, toast_rect, 16.0);
+                    painter.galley(
+                        toast_rect.center() - galley.size() * 0.5,
+                        galley,
                         t.text_primary,
                     );
                 } else {
                     self.toast = None;
                 }
             }
-        });
+
+            active_toast_rect
+        })
+        .inner;
 
         // Update OS-level interactive hit regions so background is 100% click-through
         let mut interactive_rects = Vec::with_capacity(6);
@@ -920,13 +931,7 @@ impl eframe::App for DesktopCompanionApp {
         if let Some(modal_rect) = self.approval_modal_rect {
             interactive_rects.push(modal_rect);
         }
-        if self.toast.is_some() {
-            let toast_w = 260.0;
-            let toast_h = 36.0;
-            let toast_rect = egui::Rect::from_min_size(
-                egui::Pos2::new((screen_size.x - toast_w) * 0.5, 24.0),
-                Vec2::new(toast_w, toast_h),
-            );
+        if let Some(toast_rect) = toast_rect_opt {
             interactive_rects.push(toast_rect);
         }
 

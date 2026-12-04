@@ -464,6 +464,7 @@ impl Companion {
             t.bg_surface,
             t.hairline_border,
         );
+        crate::theme::draw_top_specular_sheen(painter, bubble_rect, 12.0);
 
         // Speech bubble pointer arrow
         let pointer_tip = Pos2::new(center.x, if is_near_top { bubble_y } else { bubble_y + bubble_h });

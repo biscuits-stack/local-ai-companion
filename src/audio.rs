@@ -646,6 +646,83 @@ fn locate_whisper_assets(cfg: &RuntimeConfig) -> Option<(PathBuf, PathBuf)> {
     }
 }
 
+fn select_whisper_release_asset(
+    releases: &[serde_json::Value],
+    os: &str,
+    arch: &str,
+) -> Option<(String, String)> {
+    let pick_for_assets = |assets: &[serde_json::Value]| -> Option<(String, String)> {
+        let extract = |a: &serde_json::Value| -> Option<(String, String)> {
+            let name = a.get("name")?.as_str()?;
+            let url = a.get("browser_download_url")?.as_str()?;
+            if url.is_empty() {
+                return None;
+            }
+            Some((name.to_string(), url.to_string()))
+        };
+
+        let find_matching = |pred: &dyn Fn(&str) -> bool| -> Option<(String, String)> {
+            for a in assets {
+                if let Some((name, url)) = extract(a) {
+                    if pred(&name.to_ascii_lowercase()) {
+                        return Some((name, url));
+                    }
+                }
+            }
+            None
+        };
+
+        match os {
+            "windows" => {
+                if arch == "aarch64" {
+                    find_matching(&|n| n.contains("win") && n.contains("arm64") && n.contains("cpu") && n.ends_with(".zip"))
+                        .or_else(|| find_matching(&|n| n.contains("win") && n.contains("arm64") && !n.contains("cuda") && n.ends_with(".zip")))
+                        .or_else(|| find_matching(&|n| n.contains("win") && n.contains("arm64") && n.ends_with(".zip")))
+                } else {
+                    find_matching(&|n| n == "whisper-bin-x64.zip")
+                        .or_else(|| find_matching(&|n| n == "whisper-blas-bin-x64.zip"))
+                        .or_else(|| {
+                            find_matching(&|n| {
+                                n.contains("win")
+                                    && n.contains("x64")
+                                    && !n.contains("cuda")
+                                    && !n.contains("cublas")
+                                    && n.ends_with(".zip")
+                            })
+                        })
+                        .or_else(|| {
+                            find_matching(&|n| n.contains("win") && n.contains("x64") && n.ends_with(".zip"))
+                        })
+                }
+            }
+            "linux" => {
+                let arch_tok = if arch == "aarch64" { "arm64" } else { "x64" };
+                find_matching(&|n| {
+                    (n.contains("ubuntu") || n.contains("linux"))
+                        && n.contains(arch_tok)
+                        && (n.ends_with(".tar.gz") || n.ends_with(".zip"))
+                })
+            }
+            other => find_matching(&|n| {
+                n.contains(other) && (n.ends_with(".zip") || n.ends_with(".tar.gz"))
+            }),
+        }
+    };
+
+    for rel in releases {
+        let Some(assets) = rel.get("assets").and_then(|v| v.as_array()) else {
+            continue;
+        };
+        if assets.is_empty() {
+            continue;
+        }
+        if let Some(found) = pick_for_assets(assets) {
+            return Some(found);
+        }
+    }
+    None
+}
+
 fn ensure_whisper_provisioned(
     cfg: &RuntimeConfig,
     event_tx: &Sender<BackendEvent>,
@@ -666,66 +743,47 @@ fn ensure_whisper_provisioned(
         && find_on_path(exe_name).is_none()
         && find_on_path("whisper-cpp").is_none()
     {
-        let rel = http_get_json_resilient(
-            "https://api.github.com/repos/ggml-org/whisper.cpp/releases/latest",
+        let releases_vec = http_get_json_resilient(
+            "https://api.github.com/repos/ggml-org/whisper.cpp/releases?per_page=15",
             20,
-        )?;
-        let assets = rel
-            .get("assets")
-            .and_then(|v| v.as_array())
-            .ok_or_else(|| "Missing assets in whisper.cpp release".to_string())?;
+        )
+        .ok()
+        .and_then(|v| v.as_array().cloned())
+        .filter(|arr| !arr.is_empty());
 
-        let target_asset = if cfg!(windows) {
-            assets
-                .iter()
-                .find(|a| {
-                    a.get("name")
-                        .and_then(|s| s.as_str())
-                        .map(|n| n.eq_ignore_ascii_case("whisper-bin-x64.zip"))
-                        .unwrap_or(false)
-                })
-                .or_else(|| {
-                    assets.iter().find(|a| {
-                        let n = a
-                            .get("name")
-                            .and_then(|s| s.as_str())
-                            .unwrap_or("")
-                            .to_ascii_lowercase();
-                        n.contains("win") && n.contains("x64") && n.ends_with(".zip")
-                    })
-                })
-        } else {
-            assets.iter().find(|a| {
-                let n = a
-                    .get("name")
-                    .and_then(|s| s.as_str())
-                    .unwrap_or("")
-                    .to_ascii_lowercase();
-                n.contains(std::env::consts::OS) && (n.ends_with(".zip") || n.ends_with(".tar.gz"))
-            })
-        }
+        let releases = match releases_vec {
+            Some(arr) => arr,
+            None => {
+                let latest = http_get_json_resilient(
+                    "https://api.github.com/repos/ggml-org/whisper.cpp/releases/latest",
+                    20,
+                )?;
+                vec![latest]
+            }
+        };
+
+        let (name, url) = select_whisper_release_asset(
+            &releases,
+            std::env::consts::OS,
+            std::env::consts::ARCH,
+        )
         .ok_or_else(|| {
             "No matching prebuilt whisper-cli binary found; install whisper-cpp or place whisper-cli in runtime/bin/audio/whisper/."
                 .to_string()
         })?;
 
-        let name = target_asset
-            .get("name")
-            .and_then(|v| v.as_str())
-            .ok_or_else(|| "Missing whisper asset name".to_string())?;
-        let url = target_asset
-            .get("browser_download_url")
-            .and_then(|v| v.as_str())
-            .ok_or_else(|| "Missing whisper asset url".to_string())?;
-
-        let archive = cfg.cache_dir.join(name);
-        download_file_with_progress(url, &archive, name, false, &dummy_status, event_tx)?;
+        println!("[Audio][STT] Downloading Whisper binary: {name}");
+        let archive = cfg.cache_dir.join(&name);
+        download_file_with_progress(&url, &archive, &name, false, &dummy_status, event_tx)?;
         fs::create_dir_all(&whisper_dir)
             .map_err(|e| format!("Failed creating {:?}: {e}", whisper_dir))?;
         extract_archive_raw(&archive, &whisper_dir)?;
     }
 
     let model_dest = cfg.models_dir.join("whisper").join("ggml-base.en.bin");
+    if let Some(parent) = model_dest.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
     const MODEL_URL: &str =
         "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-base.en.bin";
     download_file_with_progress(
@@ -1021,5 +1079,84 @@ fn run_stt_worker(
                 &event_tx,
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn select_whisper_release_asset_skips_empty_latest_and_picks_prebuilt_win_x64() {
+        let releases = vec![
+            serde_json::json!({
+                "tag_name": "v1.9.6",
+                "assets": []
+            }),
+            serde_json::json!({
+                "tag_name": "b5907",
+                "assets": [
+                    {
+                        "name": "whisper-bin-ubuntu-x64.tar.gz",
+                        "browser_download_url": "https://example.com/ubuntu-x64.tar.gz"
+                    },
+                    {
+                        "name": "whisper-bin-win-cpu-arm64.zip",
+                        "browser_download_url": "https://example.com/win-cpu-arm64.zip"
+                    },
+                    {
+                        "name": "whisper-bin-win-cuda-12.4.0-x64.zip",
+                        "browser_download_url": "https://example.com/win-cuda-x64.zip"
+                    },
+                    {
+                        "name": "whisper-bin-x64.zip",
+                        "browser_download_url": "https://example.com/whisper-bin-x64.zip"
+                    }
+                ]
+            }),
+        ];
+
+        assert_eq!(
+            select_whisper_release_asset(&releases, "windows", "x86_64"),
+            Some((
+                "whisper-bin-x64.zip".to_string(),
+                "https://example.com/whisper-bin-x64.zip".to_string()
+            ))
+        );
+        assert_eq!(
+            select_whisper_release_asset(&releases, "windows", "aarch64"),
+            Some((
+                "whisper-bin-win-cpu-arm64.zip".to_string(),
+                "https://example.com/win-cpu-arm64.zip".to_string()
+            ))
+        );
+        assert_eq!(
+            select_whisper_release_asset(&releases, "linux", "x86_64"),
+            Some((
+                "whisper-bin-ubuntu-x64.tar.gz".to_string(),
+                "https://example.com/ubuntu-x64.tar.gz".to_string()
+            ))
+        );
+    }
+
+    #[test]
+    #[ignore]
+    fn provision_whisper_stt_live() {
+        let cfg = RuntimeConfig::load();
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let (bin, model) = ensure_whisper_provisioned(&cfg, &tx)
+            .expect("Expected Whisper STT binary and model provisioning to succeed");
+        println!("[LIVE WHISPER] bin={bin:?}, model={model:?}");
+        assert!(bin.is_file(), "Missing whisper binary at {bin:?}");
+        assert!(model.is_file(), "Missing whisper model at {model:?}");
+        let mut cmd = Command::new(&bin);
+        cmd.arg("--help");
+        if let Some(parent) = bin.parent() {
+            cmd.current_dir(parent);
+        }
+        #[cfg(windows)]
+        cmd.creation_flags(CREATE_NO_WINDOW);
+        let out = cmd.output().expect("Failed running whisper-cli --help");
+        assert!(out.status.success(), "whisper-cli --help failed: {out:?}");
     }
 }

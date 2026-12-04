@@ -7,6 +7,7 @@ mod chat;
 mod companion;
 mod config;
 mod hardware;
+mod markdown;
 mod models;
 mod screen;
 mod theme;
@@ -40,6 +41,7 @@ fn main() -> eframe::Result<()> {
         "AI Desktop Companion",
         options,
         Box::new(|cc| {
+            cc.egui_ctx.options_mut(|o| o.theme_preference = egui::ThemePreference::Dark);
             theme::apply_theme(&cc.egui_ctx);
             Ok(Box::new(DesktopCompanionApp::new(cc)))
         }),

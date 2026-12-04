@@ -86,15 +86,29 @@ pub struct ThemeTokens {
     pub status_warn: Color32,
     /// Subdued terracotta red for muted state.
     pub status_muted: Color32,
+    /// Muted crimson for Stop Generating control.
+    pub status_stop: Color32,
+
+    // -------------------------------------------------------------------------
+    // Markdown / Code Block Surfaces
+    // -------------------------------------------------------------------------
+    /// Container fill for markdown code blocks.
+    pub bg_code_block: Color32,
+    /// Deep background for scrollable code body & preview boxes.
+    pub bg_code_body: Color32,
+    /// Code block header bar fill (language tag + Copy button).
+    pub bg_code_header: Color32,
+    /// Subtle pill background for inline `code` spans.
+    pub bg_inline_code: Color32,
 
     // -------------------------------------------------------------------------
     // Restrained Roundings
     // -------------------------------------------------------------------------
-    /// 10.0px for primary cards, speech bubbles, and window panels.
+    /// 12.0px for primary cards, speech bubbles, and window panels.
     pub rounding_card: egui::Rounding,
-    /// 6.0px for inputs, buttons, and control pills.
+    /// 7.0px for inputs, buttons, and control pills.
     pub rounding_control: egui::Rounding,
-    /// 4.0px for small badges and tags.
+    /// 5.0px for small badges and tags.
     pub rounding_badge: egui::Rounding,
 
     // -------------------------------------------------------------------------
@@ -112,45 +126,54 @@ impl Default for ThemeTokens {
 }
 
 impl ThemeTokens {
-    /// Factory for the "Smoked Mica" aesthetic.
+    /// Factory for the "Smoked Mica" aesthetic matching Frontend_Reference.
     pub fn smoked_mica() -> Self {
         Self {
             bg_transparent: Color32::from_rgba_premultiplied(0, 0, 0, 0),
-            bg_surface: Color32::from_rgb(24, 24, 27),          // #18181B
-            bg_surface_elevated: Color32::from_rgb(24, 24, 27), // #18181B
-            bg_surface_subtle: Color32::from_rgb(35, 35, 41),   // #232329
-            bg_surface_hover: Color32::from_rgb(44, 44, 52),    // #2C2C34
-            bg_surface_active: Color32::from_rgba_premultiplied(58, 58, 70, 220),
-            bg_user_bubble: Color32::from_rgb(52, 56, 64),
-            bg_active_control: Color32::from_rgb(56, 60, 68),
-            text_active_control: Color32::from_rgb(238, 238, 234),
-            border_active_control: Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 30)),
+            bg_surface: Color32::from_rgba_unmultiplied(20, 20, 24, 244), // #141418 (96%)
+            bg_surface_elevated: Color32::from_rgb(30, 30, 36),           // #1E1E24
+            bg_surface_subtle: Color32::from_rgb(38, 39, 46),             // #26272E
+            bg_surface_hover: Color32::from_rgb(48, 50, 59),              // #30323B
+            bg_surface_active: Color32::from_rgba_premultiplied(62, 64, 78, 230),
+            bg_user_bubble: Color32::from_rgb(45, 54, 68),                // #2D3644
+            bg_active_control: Color32::from_rgb(64, 74, 92),             // #404A5C
+            text_active_control: Color32::from_rgb(242, 244, 248),        // #F2F4F8
+            border_active_control: Stroke::new(
+                1.0_f32,
+                Color32::from_rgba_unmultiplied(255, 255, 255, 34),
+            ),
 
-            hairline_subtle: Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 16)),
-            hairline_border: Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 18)),
-            hairline_sheen: Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 25)),
-            hairline_focus: Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 35)),
+            hairline_subtle: Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 14)),
+            hairline_border: Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 22)),
+            hairline_sheen: Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 32)),
+            hairline_focus: Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 42)),
 
-            accent: Color32::from_rgb(215, 205, 190),
-            accent_subtle: Color32::from_rgba_premultiplied(215, 205, 190, 35),
+            accent: Color32::from_rgb(224, 212, 194),                     // #E0D4C2 champagne ivory
+            accent_subtle: Color32::from_rgba_premultiplied(224, 212, 194, 35),
 
-            text_primary: Color32::from_rgb(232, 232, 228),
-            text_secondary: Color32::from_rgb(214, 214, 210),
-            text_muted: Color32::from_rgb(192, 192, 188),
-            text_on_light: Color32::from_rgb(24, 24, 28), // #18181C
-            text_on_light_muted: Color32::from_rgb(72, 72, 80), // #484850
+            text_primary: Color32::from_rgb(240, 241, 245),               // #F0F1F5
+            text_secondary: Color32::from_rgb(162, 165, 176),             // #A2A5B0
+            text_muted: Color32::from_rgb(115, 118, 130),                 // #737682
+            text_on_light: Color32::from_rgb(24, 24, 28),                 // #18181C
+            text_on_light_muted: Color32::from_rgb(72, 72, 80),           // #484850
 
-            status_live: Color32::from_rgb(82, 188, 122),
-            status_warn: Color32::from_rgb(218, 165, 68),
-            status_muted: Color32::from_rgb(210, 85, 85),
+            status_live: Color32::from_rgb(82, 196, 130),                 // #52C482
+            status_warn: Color32::from_rgb(232, 180, 88),                 // #E8B458
+            status_muted: Color32::from_rgb(218, 92, 92),                 // #DA5C5C
+            status_stop: Color32::from_rgb(155, 58, 58),                  // #9B3A3A
 
-            rounding_card: egui::Rounding::same(10.0),
-            rounding_control: egui::Rounding::same(6.0),
-            rounding_badge: egui::Rounding::same(4.0),
+            bg_code_block: Color32::from_rgb(18, 18, 21),                 // #121215
+            bg_code_body: Color32::from_rgb(13, 13, 17),                  // #0D0D11
+            bg_code_header: Color32::from_rgb(16, 16, 21),                // #101015
+            bg_inline_code: Color32::from_rgb(24, 25, 31),                // #18191F
+
+            rounding_card: egui::Rounding::same(12.0),
+            rounding_control: egui::Rounding::same(7.0),
+            rounding_badge: egui::Rounding::same(5.0),
 
             item_spacing: Vec2::new(6.0, 6.0),
             window_margin: egui::Margin::symmetric(10.0, 8.0),
-            button_padding: Vec2::new(8.0, 4.0),
+            button_padding: Vec2::new(8.0, 5.0),
         }
     }
 }
@@ -158,6 +181,18 @@ impl ThemeTokens {
 /// Access the active design tokens.
 pub fn tokens() -> &'static ThemeTokens {
     THEME_TOKENS.get_or_init(ThemeTokens::smoked_mica)
+}
+
+/// Paints a crisp 1.0px top-edge specular sheen highlight for Smoked Mica glass surfaces.
+pub fn draw_top_specular_sheen(painter: &egui::Painter, rect: egui::Rect, inset_x: f32) {
+    if rect.width() <= inset_x * 2.0 + 4.0 {
+        return;
+    }
+    let y = rect.min.y + 1.0;
+    painter.line_segment(
+        [egui::Pos2::new(rect.min.x + inset_x, y), egui::Pos2::new(rect.max.x - inset_x, y)],
+        tokens().hairline_sheen,
+    );
 }
 
 /// Returns true when `fill` is perceptually light and requires dark text.
@@ -302,28 +337,28 @@ pub fn apply_theme(ctx: &egui::Context) {
     visuals.window_rounding = t.rounding_card;
     visuals.menu_rounding = t.rounding_card;
 
-    // Window stroke: subtle 7% hairline border instead of bright white
-    visuals.window_stroke = Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 18));
+    // Window stroke: subtle hairline border matching smoked glass
+    visuals.window_stroke = t.hairline_border;
 
     // Widget visuals:
     // CRITICAL: expansion = 0.0 across all states prevents bounds jitter or hit-test region mismatch.
     visuals.widgets.noninteractive.expansion = 0.0;
-    visuals.widgets.noninteractive.weak_bg_fill = Color32::from_rgb(24, 24, 27); // #18181B
-    visuals.widgets.noninteractive.bg_fill = Color32::from_rgb(24, 24, 27); // #18181B
-    visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 16));
+    visuals.widgets.noninteractive.weak_bg_fill = t.bg_surface_elevated;
+    visuals.widgets.noninteractive.bg_fill = t.bg_surface_elevated;
+    visuals.widgets.noninteractive.bg_stroke = t.hairline_subtle;
     visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, t.text_secondary);
     visuals.widgets.noninteractive.rounding = t.rounding_control;
 
     visuals.widgets.inactive.expansion = 0.0;
-    visuals.widgets.inactive.weak_bg_fill = Color32::from_rgb(35, 35, 41); // #232329
-    visuals.widgets.inactive.bg_fill = Color32::from_rgb(35, 35, 41); // #232329
-    visuals.widgets.inactive.bg_stroke = Stroke::NONE; // no white outlines around idle buttons
+    visuals.widgets.inactive.weak_bg_fill = t.bg_surface_subtle;
+    visuals.widgets.inactive.bg_fill = t.bg_surface_subtle;
+    visuals.widgets.inactive.bg_stroke = Stroke::NONE;
     visuals.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, t.text_primary);
     visuals.widgets.inactive.rounding = t.rounding_control;
 
     visuals.widgets.hovered.expansion = 0.0;
-    visuals.widgets.hovered.weak_bg_fill = Color32::from_rgb(44, 44, 52); // #2C2C34
-    visuals.widgets.hovered.bg_fill = Color32::from_rgb(44, 44, 52); // #2C2C34
+    visuals.widgets.hovered.weak_bg_fill = t.bg_surface_hover;
+    visuals.widgets.hovered.bg_fill = t.bg_surface_hover;
     visuals.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 28));
     visuals.widgets.hovered.fg_stroke = Stroke::new(1.0_f32, t.text_primary);
     visuals.widgets.hovered.rounding = t.rounding_control;
@@ -336,8 +371,8 @@ pub fn apply_theme(ctx: &egui::Context) {
     visuals.widgets.active.rounding = t.rounding_control;
 
     visuals.widgets.open.expansion = 0.0;
-    visuals.widgets.open.weak_bg_fill = Color32::from_rgb(44, 44, 52);
-    visuals.widgets.open.bg_fill = Color32::from_rgb(44, 44, 52);
+    visuals.widgets.open.weak_bg_fill = t.bg_surface_hover;
+    visuals.widgets.open.bg_fill = t.bg_surface_hover;
     visuals.widgets.open.bg_stroke = Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 28));
     visuals.widgets.open.fg_stroke = Stroke::new(1.0_f32, t.text_primary);
     visuals.widgets.open.rounding = t.rounding_control;
