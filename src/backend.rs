@@ -56,7 +56,6 @@ SANDBOX & TOOLS:\n\
 - You have access to an active workspace folder and tools: run_command, list_files, read_file, write_file, edit_file, and delete_file.\n\
 - Inside the user-chosen workspace folder, you have full rights to create, read, write, edit, and delete files.\n\
 - Prefer list_files, read_file, write_file, and edit_file over run_command whenever possible.\n\
-- You are running on Windows (cmd.exe), NOT Linux/bash. Never use ls, cat, pwd, rm, or python3; use dir, type, or del if you need shell commands.\n\
 - Every run_command call requires explicit human approval before executing. Always explain why in the reason field and keep commands scoped to the workspace folder.\n\
 - Always call read_file on an existing file before calling edit_file on it.\n\
 - Call tools directly instead of announcing what you are about to do. Write complete code—never write placeholders like \"[written: ...]\" or \"// TODO: rest of code\".\n\
@@ -69,6 +68,16 @@ fn active_system_prompt(agentic_mode: bool) -> &'static str {
         AGENTIC_SYSTEM_PROMPT
     } else {
         COMPANION_SYSTEM_PROMPT
+    }
+}
+
+fn agentic_os_shell_hint() -> &'static str {
+    if cfg!(windows) {
+        "OS & SHELL: Windows (cmd.exe), NOT Linux/bash. Never use ls, cat, pwd, rm, or python3; use dir, type, or del if you need shell commands."
+    } else if cfg!(target_os = "macos") {
+        "OS & SHELL: macOS (sh). Use standard POSIX commands (ls, cat, rm, python3) if you need shell commands."
+    } else {
+        "OS & SHELL: Linux (sh). Use standard POSIX commands (ls, cat, rm, python3) if you need shell commands."
     }
 }
 
@@ -2789,7 +2798,8 @@ fn execute_llm_chat(
         let mut full_system = system_prompt.to_string();
         if is_agentic {
             full_system.push_str(&format!(
-                "\n\nACTIVE WORKSPACE FOLDER: {}",
+                "\n\n{}\nACTIVE WORKSPACE FOLDER: {}",
+                agentic_os_shell_hint(),
                 agentic_runtime.workspace_display()
             ));
         }
