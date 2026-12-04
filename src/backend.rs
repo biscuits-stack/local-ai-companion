@@ -25,6 +25,14 @@ use crate::types::{CompanionEmotion, LlmStatus};
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
+static TEXT_TOKEN_SCALE_PERMILLE: AtomicU32 = AtomicU32::new(1000);
+static IMAGE_TOKEN_ESTIMATE: AtomicU32 = AtomicU32::new(1024);
+
+fn reset_token_calibration() {
+    TEXT_TOKEN_SCALE_PERMILLE.store(1000, Ordering::Relaxed);
+    IMAGE_TOKEN_ESTIMATE.store(1024, Ordering::Relaxed);
+}
+
 const COMPANION_SYSTEM_PROMPT: &str = "You are Shrimp, an intelligent, charming, and lively desktop AI companion. \
 You have three core capabilities: you can HEAR the user through their microphone, \
 you can TALK back naturally with expressive emotion and neural voice, and you can SEE the user's screen \
@@ -1547,15 +1555,15 @@ fn launch_selected_model(
                 } else {
                     effective_ngl
                 };
-                let ctx = if profile.vram_mb.map(|mb| mb <= 4_096).unwrap_or(false) {
-                    4096
-                } else {
-                    effective_ctx.min(8192)
-                };
-                (ngl, ctx, "q8_0")
-            } else {
-                (effective_ngl, effective_ctx, kv_cache_type)
+            let ctx = match profile.vram_mb {
+                Some(mb) if mb <= 4_096 => 4096,
+                Some(mb) if mb >= 6_144 => cfg.ctx_size.clamp(8192, 16384),
+                _ => effective_ctx.min(8192),
             };
+            (ngl, ctx, "q8_0")
+        } else {
+            (effective_ngl, effective_ctx, kv_cache_type)
+        };
 
             let has_mmproj = cfg
                 .mmproj_path
@@ -1563,6 +1571,7 @@ fn launch_selected_model(
                 .map(|p| p.exists())
                 .unwrap_or(false);
             active_ctx_size.store(llama_ctx, Ordering::Relaxed);
+            reset_token_calibration();
             active_is_strata.store(false, Ordering::Relaxed);
             active_has_vision.store(has_mmproj, Ordering::Relaxed);
 
@@ -1658,6 +1667,7 @@ fn launch_selected_model(
                 4096
             };
             active_ctx_size.store(strata_ctx, Ordering::Relaxed);
+            reset_token_calibration();
             active_is_strata.store(true, Ordering::Relaxed);
 
             let pack_dir = cfg
@@ -2220,6 +2230,7 @@ fn build_user_message_with_screen(
                     "{user_text}\n\n[LIVE SCREENSHOT ATTACHED — answer directly based on the image]"
                 );
                 let toks = estimate_tokens(&prompt_text);
+                let img_toks = IMAGE_TOKEN_ESTIMATE.load(Ordering::Relaxed) as usize;
                 let msg = serde_json::json!({
                     "role": "user",
                     "content": [
@@ -2227,7 +2238,7 @@ fn build_user_message_with_screen(
                         { "type": "image_url", "image_url": { "url": format!("data:image/jpeg;base64,{b64}") } }
                     ]
                 });
-                return (msg, toks, 1024);
+                return (msg, toks, img_toks);
             }
             Err(e) => println!("[Vision] Screen capture failed, falling back to OCR: {e}"),
         }
@@ -2285,11 +2296,16 @@ fn extract_reply_content(json: &serde_json::Value) -> String {
 }
 
 fn estimate_tokens(text: &str) -> usize {
-    // Conservative ~3 chars/token + message framing overhead so prompt never unexpectedly overflows
-    (text.len() + 2) / 3 + 8
+    // Conservative ~3 chars/token + message framing overhead, scaled by overflow calibration.
+    let base = (text.len() + 2) / 3 + 8;
+    let scale = TEXT_TOKEN_SCALE_PERMILLE
+        .load(Ordering::Relaxed)
+        .clamp(1000, 3000) as usize;
+    base.saturating_mul(scale) / 1000
 }
 
 fn estimate_message_tokens(msg: &serde_json::Value) -> usize {
+    let image_reserve = IMAGE_TOKEN_ESTIMATE.load(Ordering::Relaxed) as usize;
     let content_toks = match msg.get("content") {
         Some(serde_json::Value::String(s)) => estimate_tokens(s),
         Some(serde_json::Value::Array(parts)) => {
@@ -2302,7 +2318,7 @@ fn estimate_message_tokens(msg: &serde_json::Value) -> usize {
                     }
                     Some("image_url") => {
                         // Fixed multimodal vision budget; never count raw base64 byte length.
-                        total += 1024;
+                        total += image_reserve;
                     }
                     _ => total += 64,
                 }
@@ -2316,6 +2332,167 @@ fn estimate_message_tokens(msg: &serde_json::Value) -> usize {
         .map(|tc| estimate_tokens(&tc.to_string()) + 16)
         .unwrap_or(0);
     content_toks + tool_call_toks
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ContextOverflow {
+    prompt_tokens: Option<usize>,
+    ctx: Option<usize>,
+}
+
+fn scan_digits_after(low: &str, patterns: &[&str]) -> Option<usize> {
+    for pat in patterns {
+        if let Some(pos) = low.find(pat) {
+            let rest = &low[pos + pat.len()..];
+            let trimmed = rest.trim_start_matches(|c: char| c.is_ascii_whitespace() || c == '"');
+            let digits: String = trimmed.chars().take_while(|c| c.is_ascii_digit()).collect();
+            if !digits.is_empty() {
+                if let Ok(val) = digits.parse::<usize>() {
+                    return Some(val);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn parse_context_overflow(body: &str) -> Option<ContextOverflow> {
+    let low = body.to_ascii_lowercase();
+    if !low.contains("context") {
+        return None;
+    }
+    const MARKERS: &[&str] = &[
+        "exceed",
+        "no room",
+        "too long",
+        "context size",
+        "context length",
+        "context window",
+    ];
+    if !MARKERS.iter().any(|m| low.contains(m)) {
+        return None;
+    }
+    let prompt_tokens = scan_digits_after(
+        &low,
+        &[
+            "prompt (",
+            "prompt(",
+            "\"n_prompt_tokens\":",
+            "n_prompt_tokens:",
+            "n_prompt_tokens=",
+        ],
+    );
+    let ctx = scan_digits_after(
+        &low,
+        &[
+            "context (",
+            "context(",
+            "\"n_ctx\":",
+            "n_ctx:",
+            "n_ctx=",
+        ],
+    );
+    Some(ContextOverflow { prompt_tokens, ctx })
+}
+
+fn calibrated_text_scale(current: u32, estimated: usize, actual: usize) -> u32 {
+    if estimated == 0 {
+        return (current.saturating_mul(135) / 100).clamp(current, 3000);
+    }
+    let scaled = (current as u64)
+        .saturating_mul(actual as u64)
+        .saturating_mul(11)
+        / (estimated as u64).saturating_mul(10);
+    (scaled as u32).max(current).min(3000)
+}
+
+fn calibrated_image_estimate(current: u32, estimated_total: usize, actual: usize) -> u32 {
+    let delta = actual.saturating_sub(estimated_total).saturating_mul(11) / 10;
+    let next = (current as usize).saturating_add(delta);
+    (next.min(16_384) as u32).max(current)
+}
+
+fn messages_contain_image(msgs: &[serde_json::Value]) -> bool {
+    msgs.iter().any(|msg| {
+        msg.get("content")
+            .and_then(|c| c.as_array())
+            .map(|parts| {
+                parts.iter().any(|part| {
+                    part.get("type").and_then(|t| t.as_str()) == Some("image_url")
+                })
+            })
+            .unwrap_or(false)
+    })
+}
+
+fn apply_overflow_calibration(
+    msgs: &[serde_json::Value],
+    ov: &ContextOverflow,
+    estimated_total: usize,
+) {
+    if let Some(actual) = ov.prompt_tokens {
+        if messages_contain_image(msgs) {
+            let cur = IMAGE_TOKEN_ESTIMATE.load(Ordering::Relaxed);
+            let next = calibrated_image_estimate(cur, estimated_total, actual);
+            IMAGE_TOKEN_ESTIMATE.store(next, Ordering::Relaxed);
+            println!(
+                "[LLM] Context overflow calibration: image estimate {cur} -> {next} (estimated={estimated_total}, actual={actual})"
+            );
+        } else {
+            let cur = TEXT_TOKEN_SCALE_PERMILLE.load(Ordering::Relaxed);
+            let next = calibrated_text_scale(cur, estimated_total, actual);
+            TEXT_TOKEN_SCALE_PERMILLE.store(next, Ordering::Relaxed);
+            println!(
+                "[LLM] Context overflow calibration: text scale {cur} -> {next} permille (estimated={estimated_total}, actual={actual})"
+            );
+        }
+    } else {
+        let cur = TEXT_TOKEN_SCALE_PERMILLE.load(Ordering::Relaxed);
+        let next = (cur.saturating_mul(135) / 100).max(cur).min(3000);
+        TEXT_TOKEN_SCALE_PERMILLE.store(next, Ordering::Relaxed);
+        println!("[LLM] Context overflow calibration: bumped text scale {cur} -> {next} permille");
+    }
+}
+
+fn text_only_user_message(user_text: &str, note: &str) -> serde_json::Value {
+    serde_json::json!({
+        "role": "user",
+        "content": format!("{user_text}\n\n{note}"),
+    })
+}
+
+fn truncate_str_chars(s: &str, max_chars: usize) -> String {
+    let mut iter = s.char_indices();
+    if let Some((byte_idx, _)) = iter.nth(max_chars) {
+        format!(
+            "{}\n...[truncated to fit the model's context window]",
+            &s[..byte_idx]
+        )
+    } else {
+        s.to_string()
+    }
+}
+
+fn truncate_user_message_to_chars(msg: &serde_json::Value, max_chars: usize) -> serde_json::Value {
+    let mut cloned = msg.clone();
+    match cloned.get_mut("content") {
+        Some(serde_json::Value::String(s)) => {
+            *s = truncate_str_chars(s, max_chars);
+        }
+        Some(serde_json::Value::Array(parts)) => {
+            if let Some(slot) = parts
+                .iter_mut()
+                .find(|p| p.get("type").and_then(|t| t.as_str()) == Some("text"))
+                .and_then(|p| p.get_mut("text"))
+            {
+                if let Some(s) = slot.as_str() {
+                    *slot = serde_json::Value::String(truncate_str_chars(s, max_chars));
+                }
+            }
+        }
+        _ => {}
+    }
+    cloned
 }
 
 fn trim_history_to_budget(
@@ -2409,6 +2586,42 @@ fn append_progress_to_user_message(
     cloned
 }
 
+fn build_compaction_progress_note(executed_tool_logs: &[String]) -> String {
+    let recent_logs: Vec<&str> = executed_tool_logs
+        .iter()
+        .rev()
+        .take(24)
+        .map(|s| s.as_str())
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect();
+    let summary_body = if recent_logs.is_empty() {
+        "- (no workspace tools completed yet)".to_string()
+    } else {
+        format!("- {}", recent_logs.join("\n- "))
+    };
+    format!(
+        "[Earlier tool rounds were compacted to preserve context headroom. Completed workspace actions so far:\n{summary_body}\nContinue with remaining steps; call read_file if you need to inspect any file.]"
+    )
+}
+
+fn force_compact_working_messages(
+    working_messages: &mut Vec<serde_json::Value>,
+    base_user_msg: &serde_json::Value,
+    executed_tool_logs: &[String],
+) {
+    if working_messages.is_empty() {
+        return;
+    }
+    let progress_note = build_compaction_progress_note(executed_tool_logs);
+    let system_msg = working_messages[0].clone();
+    *working_messages = vec![
+        system_msg,
+        append_progress_to_user_message(base_user_msg, &progress_note),
+    ];
+}
+
 fn compact_working_messages_if_needed(
     working_messages: &mut Vec<serde_json::Value>,
     base_user_msg: &serde_json::Value,
@@ -2440,23 +2653,7 @@ fn compact_working_messages_if_needed(
         })
         .unwrap_or(n);
 
-    let recent_logs: Vec<&str> = executed_tool_logs
-        .iter()
-        .rev()
-        .take(24)
-        .map(|s| s.as_str())
-        .collect::<Vec<_>>()
-        .into_iter()
-        .rev()
-        .collect();
-    let summary_body = if recent_logs.is_empty() {
-        "- (no workspace tools completed yet)".to_string()
-    } else {
-        format!("- {}", recent_logs.join("\n- "))
-    };
-    let progress_note = format!(
-        "[Earlier tool rounds were compacted to preserve context headroom. Completed workspace actions so far:\n{summary_body}\nContinue with remaining steps; call read_file if you need to inspect any file.]"
-    );
+    let progress_note = build_compaction_progress_note(executed_tool_logs);
 
     let mut rebuilt = Vec::with_capacity(2 + n.saturating_sub(chosen_tail));
     rebuilt.push(working_messages[0].clone());
@@ -2658,7 +2855,9 @@ fn send_completion_request(
 fn should_retry_thinking_fallback(err: &CompletionError, allow_400_effort_fallback: bool) -> bool {
     match err {
         CompletionError::Status(500, _) => true,
-        CompletionError::Status(400, _) => allow_400_effort_fallback,
+        CompletionError::Status(400, body) => {
+            allow_400_effort_fallback && parse_context_overflow(body).is_none()
+        }
         _ => false,
     }
 }
@@ -2741,6 +2940,10 @@ fn execute_llm_chat(
     } else {
         None
     };
+    let tool_reserve = tools_schema
+        .as_ref()
+        .map(|s| estimate_tokens(&serde_json::Value::Array(s.clone()).to_string()) + 64)
+        .unwrap_or(0);
 
     let take_screen = force_screenshot || should_take_screenshot(user_text);
     let has_native_vision = active_has_vision.load(Ordering::Relaxed);
@@ -2776,8 +2979,7 @@ fn execute_llm_chat(
 
     let estimate_turn_tokens = |msgs: &[serde_json::Value]| -> usize {
         let msg_toks: usize = msgs.iter().map(estimate_message_tokens).sum();
-        let tool_toks = if is_agentic { 450 } else { 0 };
-        msg_toks + tool_toks + 256
+        msg_toks + tool_reserve + 256
     };
     let compute_reply_tokens = |msgs: &[serde_json::Value]| -> u32 {
         if is_agentic {
@@ -2791,8 +2993,8 @@ fn execute_llm_chat(
 
     let build_messages = |hist: &[serde_json::Value],
                           u_msg: &serde_json::Value,
-                          u_tokens: usize,
-                          img_res: usize,
+                          _u_tokens: usize,
+                          _img_res: usize,
                           extra_sys: Option<&str>|
      -> (Vec<serde_json::Value>, usize) {
         let mut full_system = system_prompt.to_string();
@@ -2807,8 +3009,14 @@ fn execute_llm_chat(
             full_system.push_str("\n\n");
             full_system.push_str(extra);
         }
-        let fixed_tokens = estimate_tokens(&full_system) + u_tokens + img_res + 128;
-        let history_budget = ctx_limit.saturating_sub(reply_tokens as usize + fixed_tokens);
+        let reply_reserve = if is_agentic {
+            (reply_tokens as usize).min(ctx_limit / 4)
+        } else {
+            reply_tokens as usize
+        };
+        let fixed_tokens =
+            estimate_tokens(&full_system) + estimate_message_tokens(u_msg) + tool_reserve + 128;
+        let history_budget = ctx_limit.saturating_sub(reply_reserve + fixed_tokens);
         let trimmed_history = trim_history_to_budget(hist, history_budget);
         let trimmed_len = trimmed_history.len();
 
@@ -2844,9 +3052,69 @@ fn execute_llm_chat(
     );
 
     // Auto-recover if prompt + history still hit context overflow (HTTP 400)
-    let mut result = match first_attempt {
-        Err(CompletionError::Status(400, _)) if trimmed_len > 0 || !history.is_empty() => {
-            println!("[LLM] Prompt exceeded context window; pruning older history and retrying.");
+    let mut result = first_attempt;
+    for attempt in 1..=3 {
+        let Err(CompletionError::Status(400, ref body)) = result else {
+            break;
+        };
+        if let Some(ov) = parse_context_overflow(body) {
+            let est = estimate_turn_tokens(&working_messages);
+            apply_overflow_calibration(&working_messages, &ov, est);
+            match attempt {
+                1 => {}
+                2 => {
+                    println!(
+                        "[LLM] Prompt exceeded context window; clearing conversation history and retrying."
+                    );
+                    history.clear();
+                }
+                _ => {
+                    if messages_contain_image(std::slice::from_ref(&user_msg)) {
+                        println!(
+                            "[LLM] Prompt exceeded context window with screenshot; omitting screenshot and retrying."
+                        );
+                        user_msg = text_only_user_message(
+                            user_text,
+                            "[Screenshot omitted: it did not fit in the model's context window.]",
+                        );
+                        image_reserve = 0;
+                    } else {
+                        println!(
+                            "[LLM] Prompt exceeded context window; truncating user input and retrying."
+                        );
+                        let allowed_tokens = ctx_limit.saturating_sub(
+                            estimate_tokens(system_prompt) + tool_reserve + 512 + 256,
+                        );
+                        let scale = TEXT_TOKEN_SCALE_PERMILLE
+                            .load(Ordering::Relaxed)
+                            .clamp(1000, 3000) as usize;
+                        let max_chars =
+                            allowed_tokens.saturating_mul(3).saturating_mul(1000) / scale;
+                        user_msg = truncate_user_message_to_chars(&user_msg, max_chars);
+                    }
+                }
+            }
+            let (rebuilt, _) =
+                build_messages(history, &user_msg, user_tokens, image_reserve, None);
+            working_messages = rebuilt;
+            let retry_cap = if is_agentic {
+                compute_reply_tokens(&working_messages).min(4096)
+            } else {
+                compute_reply_tokens(&working_messages).min(512)
+            };
+            gen_started = Instant::now();
+            result = send_completion_for_mode(
+                &chat_url,
+                &model_name,
+                &working_messages,
+                retry_cap,
+                is_agentic,
+                is_strata,
+                true,
+                tools_schema.as_deref(),
+            );
+        } else if attempt == 1 && (trimmed_len > 0 || !history.is_empty()) {
+            println!("[LLM] Prompt rejected (HTTP 400); pruning older history and retrying.");
             history.clear();
             let (minimal_messages, _) =
                 build_messages(history, &user_msg, user_tokens, image_reserve, None);
@@ -2856,7 +3124,7 @@ fn execute_llm_chat(
             } else {
                 compute_reply_tokens(&working_messages).min(512)
             };
-            send_completion_for_mode(
+            result = send_completion_for_mode(
                 &chat_url,
                 &model_name,
                 &working_messages,
@@ -2865,10 +3133,12 @@ fn execute_llm_chat(
                 is_strata,
                 true,
                 tools_schema.as_deref(),
-            )
+            );
+            break;
+        } else {
+            break;
         }
-        other => other,
-    };
+    }
 
     if cancel_requested.load(Ordering::Relaxed) {
         let _ = event_tx.send(BackendEvent::AssistantState {
@@ -2918,11 +3188,73 @@ fn execute_llm_chat(
                 retry_trimmed == 0 && history.is_empty(),
                 tools_schema.as_deref(),
             );
-            result = match retry_attempt {
-                Err(CompletionError::Status(400, _))
-                    if retry_trimmed > 0 || !history.is_empty() =>
-                {
-                    println!("[LLM] Retry exceeded context window; pruning history.");
+            result = retry_attempt;
+            for attempt in 1..=3 {
+                let Err(CompletionError::Status(400, ref body)) = result else {
+                    break;
+                };
+                if let Some(ov) = parse_context_overflow(body) {
+                    let est = estimate_turn_tokens(&working_messages);
+                    apply_overflow_calibration(&working_messages, &ov, est);
+                    match attempt {
+                        1 => {}
+                        2 => {
+                            println!("[LLM] Retry exceeded context window; pruning history.");
+                            history.clear();
+                        }
+                        _ => {
+                            if messages_contain_image(std::slice::from_ref(&user_msg)) {
+                                println!(
+                                    "[LLM] Retry exceeded context window with screenshot; omitting screenshot and retrying."
+                                );
+                                user_msg = text_only_user_message(
+                                    user_text,
+                                    "[Screenshot omitted: it did not fit in the model's context window.]",
+                                );
+                                image_reserve = 0;
+                            } else {
+                                println!(
+                                    "[LLM] Retry exceeded context window; truncating user input and retrying."
+                                );
+                                let allowed_tokens = ctx_limit.saturating_sub(
+                                    estimate_tokens(system_prompt) + tool_reserve + 512 + 256,
+                                );
+                                let scale = TEXT_TOKEN_SCALE_PERMILLE
+                                    .load(Ordering::Relaxed)
+                                    .clamp(1000, 3000)
+                                    as usize;
+                                let max_chars =
+                                    allowed_tokens.saturating_mul(3).saturating_mul(1000) / scale;
+                                user_msg = truncate_user_message_to_chars(&user_msg, max_chars);
+                            }
+                        }
+                    }
+                    let (rebuilt_retry, _) = build_messages(
+                        history,
+                        &user_msg,
+                        user_tokens,
+                        image_reserve,
+                        Some(RETRY_SYS),
+                    );
+                    working_messages = rebuilt_retry;
+                    let retry_cap = if is_agentic {
+                        compute_reply_tokens(&working_messages).min(4096)
+                    } else {
+                        compute_reply_tokens(&working_messages).min(512)
+                    };
+                    gen_started = Instant::now();
+                    result = send_completion_for_mode(
+                        &chat_url,
+                        &model_name,
+                        &working_messages,
+                        retry_cap,
+                        is_agentic,
+                        is_strata,
+                        true,
+                        tools_schema.as_deref(),
+                    );
+                } else if attempt == 1 && (retry_trimmed > 0 || !history.is_empty()) {
+                    println!("[LLM] Retry rejected (HTTP 400); pruning history.");
                     history.clear();
                     let (minimal_retry, _) = build_messages(
                         history,
@@ -2937,7 +3269,7 @@ fn execute_llm_chat(
                     } else {
                         compute_reply_tokens(&working_messages).min(512)
                     };
-                    send_completion_for_mode(
+                    result = send_completion_for_mode(
                         &chat_url,
                         &model_name,
                         &working_messages,
@@ -2946,10 +3278,12 @@ fn execute_llm_chat(
                         is_strata,
                         true,
                         tools_schema.as_deref(),
-                    )
+                    );
+                    break;
+                } else {
+                    break;
                 }
-                other => other,
-            };
+            }
         }
     }
 
@@ -2959,9 +3293,56 @@ fn execute_llm_chat(
         const MAX_AGENTIC_TOOL_ROUNDS: usize = 36;
         let mut length_retries = 0usize;
         let mut unfinished_nudges = 0usize;
+        let mut overflow_recoveries = 0usize;
         for _round in 0..MAX_AGENTIC_TOOL_ROUNDS {
             if cancel_requested.load(Ordering::Relaxed) {
                 break;
+            }
+            if let Err(CompletionError::Status(400, ref body)) = result {
+                if let Some(ov) = parse_context_overflow(body) {
+                    if overflow_recoveries < 3 {
+                        overflow_recoveries += 1;
+                        let est = estimate_turn_tokens(&working_messages);
+                        apply_overflow_calibration(&working_messages, &ov, est);
+                        force_compact_working_messages(
+                            &mut working_messages,
+                            &user_msg,
+                            &executed_tool_logs,
+                        );
+                        if overflow_recoveries >= 2
+                            && messages_contain_image(std::slice::from_ref(&user_msg))
+                        {
+                            user_msg = text_only_user_message(
+                                user_text,
+                                "[Screenshot omitted: it did not fit in the model's context window.]",
+                            );
+                            force_compact_working_messages(
+                                &mut working_messages,
+                                &user_msg,
+                                &executed_tool_logs,
+                            );
+                        }
+                        let _ = event_tx.send(BackendEvent::ToolLog(
+                            "Context window full; compacted earlier steps and retrying...".to_string(),
+                        ));
+                        let _ = event_tx.send(BackendEvent::AssistantState {
+                            phase: "thinking".to_string(),
+                            emotion: CompanionEmotion::Thinking,
+                        });
+                        gen_started = Instant::now();
+                        result = send_completion_for_mode(
+                            &chat_url,
+                            &model_name,
+                            &working_messages,
+                            compute_reply_tokens(&working_messages),
+                            is_agentic,
+                            is_strata,
+                            true,
+                            tools_schema.as_deref(),
+                        );
+                        continue;
+                    }
+                }
             }
             let Ok(ref json) = result else {
                 break;
@@ -3293,7 +3674,18 @@ fn execute_llm_chat(
             });
         }
         Err(CompletionError::Status(400, body)) => {
-            let detail = if body.is_empty() {
+            let detail = if let Some(ov) = parse_context_overflow(&body) {
+                let ctx = ov.ctx.unwrap_or(ctx_limit);
+                if let Some(prompt) = ov.prompt_tokens {
+                    format!(
+                        "This conversation no longer fits in the model's {ctx}-token context window (prompt: {prompt} tokens), even after trimming. Clear the chat (trash icon) and try again, or use a smaller request."
+                    )
+                } else {
+                    format!(
+                        "This conversation no longer fits in the model's {ctx}-token context window, even after trimming. Clear the chat (trash icon) and try again, or use a smaller request."
+                    )
+                }
+            } else if body.is_empty() {
                 "Message is too long or invalid for the model's current context window. Try shortening it or raising ctx_size in config.toml.".to_string()
             } else {
                 format!("Inference server rejected request (HTTP 400): {body}")
@@ -3617,6 +4009,71 @@ mod tests {
             request_timeout_for_thinking(ThinkingConfig::EnabledDefault),
             None
         );
+    }
+
+    #[test]
+    fn parse_context_overflow_reads_counts() {
+        let user_err = r#"{"error": {"type": "invalid_request_error", "message": "request exceeds the context window: prompt (11217 tokens) leaves no room to answer in the context (8192); requests are never truncated"}}"#;
+        let parsed = parse_context_overflow(user_err).expect("should parse user server error");
+        assert_eq!(parsed.prompt_tokens, Some(11217));
+        assert_eq!(parsed.ctx, Some(8192));
+
+        let llama_err = r#"{"error":{"code":400,"message":"the request exceeds the available context size, try increasing it","type":"exceed_context_size_error","n_prompt_tokens":9000,"n_ctx":8192}}"#;
+        let parsed_llama = parse_context_overflow(llama_err).expect("should parse llama.cpp error");
+        assert_eq!(parsed_llama.prompt_tokens, Some(9000));
+        assert_eq!(parsed_llama.ctx, Some(8192));
+
+        assert!(parse_context_overflow("unknown field reasoning_effort").is_none());
+    }
+
+    #[test]
+    fn calibration_helpers_only_grow() {
+        let grown = calibrated_text_scale(1000, 7000, 11217);
+        assert!(
+            (1700..=1800).contains(&grown),
+            "expected grown text scale in 1700..=1800, got {grown}"
+        );
+        assert_eq!(calibrated_text_scale(1500, 9000, 5000), 1500);
+        assert_eq!(calibrated_text_scale(1000, 100, 50_000), 3000);
+
+        let img_grown = calibrated_image_estimate(1024, 7000, 11217);
+        assert!(img_grown > 1024 && img_grown <= 16_384, "got {img_grown}");
+    }
+
+    #[test]
+    fn force_compaction_keeps_system_and_progress_user() {
+        let mut msgs = vec![
+            serde_json::json!({"role": "system", "content": "sys"}),
+            serde_json::json!({"role": "user", "content": "build game"}),
+            serde_json::json!({"role": "assistant", "content": "step 1"}),
+            serde_json::json!({"role": "tool", "content": "ok"}),
+        ];
+        let base_user = serde_json::json!({"role": "user", "content": "build game"});
+        let logs = vec!["wrote index.html (4096 bytes)".to_string()];
+        force_compact_working_messages(&mut msgs, &base_user, &logs);
+
+        assert_eq!(msgs.len(), 2);
+        assert_eq!(msgs[0]["role"], "system");
+        assert_eq!(msgs[1]["role"], "user");
+        let user_txt = msgs[1]["content"].as_str().unwrap();
+        assert!(
+            user_txt.contains("Completed workspace actions so far"),
+            "unexpected compacted user content: {user_txt}"
+        );
+        assert!(user_txt.contains("wrote index.html"));
+    }
+
+    #[test]
+    fn should_retry_thinking_fallback_skips_overflow_400() {
+        let ov_err = CompletionError::Status(
+            400,
+            r#"{"error":{"message":"request exceeds the context window: prompt (11217 tokens) leaves no room to answer in the context (8192)"}}"#.to_string(),
+        );
+        assert!(!should_retry_thinking_fallback(&ov_err, true));
+
+        let plain_err = CompletionError::Status(400, "unknown field reasoning_effort".to_string());
+        assert!(should_retry_thinking_fallback(&plain_err, true));
+        assert!(!should_retry_thinking_fallback(&plain_err, false));
     }
 
     fn run_live_agentic_prompt_in_workspace(

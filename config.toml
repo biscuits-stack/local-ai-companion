@@ -1,9 +1,9 @@
 [runtime]
 root_dir = "runtime"
 llama_server_bin = "runtime/bin/prism/llama-server.exe"
-model_path = "runtime/models/Ternary-Bonsai-8B-Q2_0.gguf"
+model_path = "runtime/models/Inkling-2-Mini-Strata/Inkling-2-Mini-SQ-15.strata"
 mmproj_path = "runtime/models/Ternary-Bonsai-2.5-27B-mmproj-BF16.gguf"
-active_model = "runtime/models/Ternary-Bonsai-8B-Q2_0.gguf"
+active_model = "runtime/models/Inkling-2-Mini-Strata/Inkling-2-Mini-SQ-15.strata"
 
 [llm]
 backend = "auto"
