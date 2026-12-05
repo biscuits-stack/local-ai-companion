@@ -90,7 +90,10 @@ impl AgenticRuntime {
         match call.name.as_str() {
             "run_command" => self.exec_run_command(call, event_tx),
             "list_files" => {
-                let path = call.arguments.get("path").and_then(|v| v.as_str());
+                let path = tool_calling::first_str_arg(
+                    &call.arguments,
+                    &["path", "file_path", "filename", "file", "target"],
+                );
                 match self.sandbox.list_files(path) {
                     Ok(out) => ToolExecReport {
                         tool_output: out,
@@ -103,8 +106,16 @@ impl AgenticRuntime {
                 }
             }
             "read_file" => {
-                let Some(path) = call.arguments.get("path").and_then(|v| v.as_str()) else {
-                    return error_report(&call.name, "Missing required 'path' argument.".to_string());
+                let Some(path) = tool_calling::first_str_arg(
+                    &call.arguments,
+                    &["path", "file_path", "filename", "file", "target"],
+                )
+                .map(str::trim)
+                .filter(|s| !s.is_empty()) else {
+                    return error_report(
+                        &call.name,
+                        "Missing required 'path' argument. Call read_file with {\"path\": \"filename.ext\"}.".to_string(),
+                    );
                 };
                 match self.sandbox.read_file(path) {
                     Ok(out) => ToolExecReport {
@@ -115,13 +126,24 @@ impl AgenticRuntime {
                 }
             }
             "write_file" => {
-                let Some(path) = call.arguments.get("path").and_then(|v| v.as_str()) else {
-                    return error_report(&call.name, "Missing required 'path' argument.".to_string());
-                };
-                let Some(content) = call.arguments.get("content").and_then(|v| v.as_str()) else {
+                let Some(path) = tool_calling::first_str_arg(
+                    &call.arguments,
+                    &["path", "file_path", "filename", "file", "target"],
+                )
+                .map(str::trim)
+                .filter(|s| !s.is_empty()) else {
                     return error_report(
                         &call.name,
-                        "Missing required 'content' argument.".to_string(),
+                        "Missing required 'path' argument. Call write_file with {\"path\": \"filename.ext\", \"content\": \"full file text\"}.".to_string(),
+                    );
+                };
+                let Some(content) = tool_calling::first_str_arg(
+                    &call.arguments,
+                    &["content", "text", "code", "contents", "body"],
+                ) else {
+                    return error_report(
+                        &call.name,
+                        "Missing required 'content' argument. Call write_file with {\"path\": \"filename.ext\", \"content\": \"full file text\"}.".to_string(),
                     );
                 };
                 match self.sandbox.write_file(path, content) {
@@ -133,19 +155,33 @@ impl AgenticRuntime {
                 }
             }
             "edit_file" => {
-                let Some(path) = call.arguments.get("path").and_then(|v| v.as_str()) else {
-                    return error_report(&call.name, "Missing required 'path' argument.".to_string());
-                };
-                let Some(old_text) = call.arguments.get("old_text").and_then(|v| v.as_str()) else {
+                let Some(path) = tool_calling::first_str_arg(
+                    &call.arguments,
+                    &["path", "file_path", "filename", "file", "target"],
+                )
+                .map(str::trim)
+                .filter(|s| !s.is_empty()) else {
                     return error_report(
                         &call.name,
-                        "Missing required 'old_text' argument.".to_string(),
+                        "Missing required 'path' argument. Call edit_file with {\"path\": \"filename.ext\", \"old_text\": \"...\", \"new_text\": \"...\"}.".to_string(),
                     );
                 };
-                let Some(new_text) = call.arguments.get("new_text").and_then(|v| v.as_str()) else {
+                let Some(old_text) = tool_calling::first_str_arg(
+                    &call.arguments,
+                    &["old_text", "old", "search"],
+                ) else {
                     return error_report(
                         &call.name,
-                        "Missing required 'new_text' argument.".to_string(),
+                        "Missing required 'old_text' argument. Call edit_file with {\"path\": \"filename.ext\", \"old_text\": \"...\", \"new_text\": \"...\"}.".to_string(),
+                    );
+                };
+                let Some(new_text) = tool_calling::first_str_arg(
+                    &call.arguments,
+                    &["new_text", "new", "replace"],
+                ) else {
+                    return error_report(
+                        &call.name,
+                        "Missing required 'new_text' argument. Call edit_file with {\"path\": \"filename.ext\", \"old_text\": \"...\", \"new_text\": \"...\"}.".to_string(),
                     );
                 };
                 match self.sandbox.edit_file(path, old_text, new_text) {
@@ -171,14 +207,14 @@ impl AgenticRuntime {
         call: &ParsedToolCall,
         event_tx: &Sender<BackendEvent>,
     ) -> ToolExecReport {
-        let Some(command) = call
-            .arguments
-            .get("command")
-            .and_then(|v| v.as_str())
+        let Some(command) = tool_calling::first_str_arg(&call.arguments, &["command", "cmd"])
             .map(str::trim)
             .filter(|s| !s.is_empty())
         else {
-            return error_report(&call.name, "Missing required 'command' argument.".to_string());
+            return error_report(
+                &call.name,
+                "Missing required 'command' argument. Call run_command with {\"command\": \"...\", \"reason\": \"...\"}.".to_string(),
+            );
         };
 
         let reason = call
@@ -245,14 +281,16 @@ impl AgenticRuntime {
         call: &ParsedToolCall,
         event_tx: &Sender<BackendEvent>,
     ) -> ToolExecReport {
-        let Some(path) = call
-            .arguments
-            .get("path")
-            .and_then(|v| v.as_str())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        else {
-            return error_report(&call.name, "Missing required 'path' argument.".to_string());
+        let Some(path) = tool_calling::first_str_arg(
+            &call.arguments,
+            &["path", "file_path", "filename", "file", "target"],
+        )
+        .map(str::trim)
+        .filter(|s| !s.is_empty()) else {
+            return error_report(
+                &call.name,
+                "Missing required 'path' argument. Call delete_file with {\"path\": \"filename.ext\", \"reason\": \"...\"}.".to_string(),
+            );
         };
 
         // Validate path stays strictly inside the workspace before proceeding.
@@ -403,5 +441,51 @@ mod tests {
 
         let _ = fs::remove_dir_all(default_dir);
         let _ = fs::remove_dir_all(custom_dir);
+    }
+
+    #[test]
+    fn tool_aliases_and_missing_arg_examples_work() {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis();
+        let default_dir = std::env::temp_dir().join(format!("shrimp_alias_test_{unique}"));
+        let rt = AgenticRuntime::new(default_dir.clone());
+        let (ev_tx, _ev_rx) = channel();
+
+        let alias_write = rt.execute_tool_call(
+            &ParsedToolCall {
+                id: "1".to_string(),
+                name: "write_file".to_string(),
+                arguments: serde_json::json!({"file_path": "hello.txt", "code": "hi there"}),
+                parse_error: None,
+            },
+            &ev_tx,
+        );
+        assert!(alias_write
+            .tool_output
+            .contains("Wrote 8 bytes to workspace path 'hello.txt'."));
+
+        let missing_write = rt.execute_tool_call(
+            &ParsedToolCall {
+                id: "2".to_string(),
+                name: "write_file".to_string(),
+                arguments: serde_json::json!({}),
+                parse_error: None,
+            },
+            &ev_tx,
+        );
+        let err_json: serde_json::Value =
+            serde_json::from_str(&missing_write.tool_output).expect("error JSON");
+        assert!(
+            err_json["error"]
+                .as_str()
+                .unwrap_or("")
+                .contains(r#"{"path":"#),
+            "got: {}",
+            missing_write.tool_output
+        );
+
+        let _ = fs::remove_dir_all(default_dir);
     }
 }

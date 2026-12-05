@@ -27,6 +27,7 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 static TEXT_TOKEN_SCALE_PERMILLE: AtomicU32 = AtomicU32::new(1000);
 static IMAGE_TOKEN_ESTIMATE: AtomicU32 = AtomicU32::new(1024);
+const AGENTIC_MIN_CTX: u32 = 65_536;
 
 fn reset_token_calibration() {
     TEXT_TOKEN_SCALE_PERMILLE.store(1000, Ordering::Relaxed);
@@ -69,7 +70,19 @@ SANDBOX & TOOLS:\n\
 - Call tools directly instead of announcing what you are about to do. Write complete code—never write placeholders like \"[written: ...]\" or \"// TODO: rest of code\".\n\
 - When building websites or large outputs, split into clean modular files (e.g., index.html, styles.css, script.js) and write one file per tool call.\n\
 - Before your final answer, verify the files you created/edited using list_files or a quick syntax check (e.g., node --check if Node.js is available) and clean up any temporary test files you made.\n\
-- Only report file paths, behaviors, and command/test results that you directly observed in tool outputs from this session. If a tool failed, fix it or report the exact error.";
+- Only report file paths, behaviors, and command/test results that you directly observed in tool outputs from this session. If a tool failed, fix it or report the exact error.\n\n\
+TOOL ARGUMENT RULES (STRICT):\n\
+- Never call any tool with empty {} arguments. Every call must include all required keys:\n\
+  * list_files: {\"path\": \".\"}\n\
+  * read_file: {\"path\": \"file.ext\"}\n\
+  * write_file: {\"path\": \"file.ext\", \"content\": \"full file text\"}\n\
+  * edit_file: {\"path\": \"file.ext\", \"old_text\": \"exact snippet\", \"new_text\": \"replacement\"}\n\
+  * delete_file: {\"path\": \"file.ext\", \"reason\": \"why\"}\n\
+  * run_command: {\"command\": \"...\", \"reason\": \"why\"}\n\
+- Use the exact key name \"path\" (NOT \"file_path\", \"filename\", or \"file\") and \"content\" (NOT \"text\" or \"code\").\n\
+- If a tool call returns an error, NEVER repeat the same arguments—read the error and fix the missing/invalid fields on the next call.\n\
+- Never run the same test or command twice unless you edited a file in between. Once a check passes (exit 0), immediately move to the next step or deliver your final summary.\n\
+- Keep each write_file call concise (under ~200 lines); split larger files into smaller modules so JSON arguments do not break.";
 
 fn active_system_prompt(agentic_mode: bool) -> &'static str {
     if agentic_mode {
@@ -188,6 +201,7 @@ enum LlmControl {
     DownloadAndSwitch(DownloadableModel),
     RefreshCatalog,
     CatalogFetched(Vec<DownloadableModel>),
+    SetAgenticMode(bool),
 }
 
 pub struct BackendHandle {
@@ -245,6 +259,7 @@ impl BackendHandle {
             let active_strata_ref = active_is_strata.clone();
             let active_vision_ref = active_has_vision.clone();
             let active_label_ref = active_model_label.clone();
+            let agentic_ref = agentic_mode.clone();
             let ctrl_tx_clone = llm_ctrl_tx.clone();
             thread::spawn(move || {
                 run_llama_supervisor(
@@ -259,6 +274,7 @@ impl BackendHandle {
                     active_strata_ref,
                     active_vision_ref,
                     active_label_ref,
+                    agentic_ref,
                 );
             });
         }
@@ -318,7 +334,10 @@ impl BackendHandle {
     }
 
     pub fn set_agentic_mode(&self, enabled: bool) {
-        self.agentic_mode.store(enabled, Ordering::Relaxed);
+        let prev = self.agentic_mode.swap(enabled, Ordering::Relaxed);
+        if prev != enabled {
+            let _ = self.llm_ctrl_sender.send(LlmControl::SetAgenticMode(enabled));
+        }
     }
 
     pub fn pick_agentic_workspace_folder(&self) {
@@ -1479,6 +1498,164 @@ fn summarize_stderr_tail(last_server_stderr: &Arc<Mutex<Vec<String>>>) -> Option
     Some(s)
 }
 
+fn estimate_kv_cache_mb(ctx: u32, kv_type: &str, is_compact_8b: bool) -> u64 {
+    let elems_per_token: u64 = if is_compact_8b { 49_152 } else { 32_768 };
+    let bytes_x100: u64 = match kv_type {
+        "f16" => 200,
+        "q8_0" => 106,
+        "q4_0" => 56,
+        _ => 106,
+    };
+    (ctx as u64)
+        .saturating_mul(elems_per_token)
+        .saturating_mul(bytes_x100)
+        / (100 * 1024 * 1024)
+}
+
+fn available_vram_for_kv_mb(
+    free_vram_mb: Option<u64>,
+    model_bytes: u64,
+    mmproj_bytes: u64,
+) -> Option<u64> {
+    let model_mb = model_bytes / (1024 * 1024);
+    let mmproj_mb = mmproj_bytes / (1024 * 1024);
+    let overhead_mb = 1024;
+    free_vram_mb.map(|free| free.saturating_sub(model_mb + mmproj_mb + overhead_mb))
+}
+
+fn select_kv_cache_for_vram(
+    leftover_vram_mb: Option<u64>,
+    ctx: u32,
+    is_compact_8b: bool,
+) -> &'static str {
+    if let Some(avail) = leftover_vram_mb {
+        for cand in ["f16", "q8_0", "q4_0"] {
+            if estimate_kv_cache_mb(ctx, cand, is_compact_8b) <= avail {
+                return cand;
+            }
+        }
+        "q4_0"
+    } else if ctx <= 16_384 {
+        "q8_0"
+    } else {
+        "q4_0"
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_llama_launch_params(
+    profile: &HardwareProfile,
+    cfg_ctx_size: u32,
+    effective_ngl: u32,
+    effective_ctx: u32,
+    is_compact_8b: bool,
+    agentic_mode: bool,
+    free_vram_mb: Option<u64>,
+    model_bytes: u64,
+    mmproj_bytes: u64,
+) -> (u32, u32, &'static str) {
+    let (base_ngl, base_ctx) = if is_compact_8b {
+        let ngl = if !matches!(profile.backend, hardware::AcceleratorBackend::Cpu)
+            && profile
+                .vram_mb
+                .map(|mb| mb >= 2_500)
+                .unwrap_or(effective_ngl > 0)
+        {
+            99
+        } else {
+            effective_ngl
+        };
+        let ctx = match profile.vram_mb {
+            Some(mb) if mb <= 4_096 => 4096,
+            Some(mb) if mb >= 6_144 => cfg_ctx_size.clamp(8192, 16384),
+            _ => effective_ctx.min(8192),
+        };
+        (ngl, ctx)
+    } else {
+        (effective_ngl, effective_ctx)
+    };
+
+    let ctx = if agentic_mode {
+        base_ctx.max(AGENTIC_MIN_CTX)
+    } else {
+        base_ctx
+    };
+    let leftover = available_vram_for_kv_mb(free_vram_mb, model_bytes, mmproj_bytes);
+    let kv = select_kv_cache_for_vram(leftover, ctx, is_compact_8b);
+
+    let mut ngl = base_ngl;
+    if !matches!(profile.backend, hardware::AcceleratorBackend::Cpu) && base_ngl > 0 {
+        if let Some(free) = free_vram_mb {
+            let model_mb = model_bytes / (1024 * 1024);
+            let mmproj_mb = mmproj_bytes / (1024 * 1024);
+            let kv_mb = estimate_kv_cache_mb(ctx, kv, is_compact_8b);
+            let needed_mb = model_mb + mmproj_mb + kv_mb + 1024;
+            if needed_mb > free && model_mb > 0 {
+                let weight_budget = free.saturating_sub(mmproj_mb + kv_mb + 1024);
+                let total_layers: u64 = if is_compact_8b { 36 } else { 64 };
+                ngl = ((total_layers * weight_budget) / model_mb).min(base_ngl as u64) as u32;
+            }
+        }
+    }
+
+    (ngl, ctx, kv)
+}
+
+fn estimate_strata_kv_cache_mb(ctx: u32, kv_type: &str) -> u64 {
+    let elems_per_token: u64 = 24_576;
+    let bytes_x100: u64 = match kv_type {
+        "fp16" => 200,
+        "fp8" => 100,
+        "k8v4" => 75,
+        _ => 100,
+    };
+    (ctx as u64)
+        .saturating_mul(elems_per_token)
+        .saturating_mul(bytes_x100)
+        / (100 * 1024 * 1024)
+}
+
+fn resolve_strata_launch_params(
+    profile: &HardwareProfile,
+    agentic_mode: bool,
+    free_vram_mb: Option<u64>,
+    model_bytes: u64,
+    vision_bytes: u64,
+) -> (u32, &'static str) {
+    let base_ctx: u32 = if profile.vram_mb.map(|mb| mb >= 12_288).unwrap_or(false) {
+        8192
+    } else {
+        4096
+    };
+    let ctx = if agentic_mode {
+        base_ctx.max(AGENTIC_MIN_CTX)
+    } else {
+        base_ctx
+    };
+    let leftover = available_vram_for_kv_mb(free_vram_mb, model_bytes, vision_bytes);
+    let supports_k8v4 = matches!(
+        profile.backend,
+        hardware::AcceleratorBackend::Cuda { .. } | hardware::AcceleratorBackend::Cpu
+    );
+    let candidates: &[&'static str] = if supports_k8v4 {
+        &["fp16", "fp8", "k8v4"]
+    } else {
+        &["fp16", "fp8"]
+    };
+    let kv = if let Some(avail) = leftover {
+        candidates
+            .iter()
+            .copied()
+            .find(|cand| estimate_strata_kv_cache_mb(ctx, cand) <= avail)
+            .unwrap_or_else(|| *candidates.last().unwrap_or(&"fp8"))
+    } else if ctx > 16_384 && supports_k8v4 {
+        "k8v4"
+    } else {
+        "fp8"
+    };
+    (ctx, kv)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn launch_selected_model(
     cfg: &mut RuntimeConfig,
@@ -1486,7 +1663,7 @@ fn launch_selected_model(
     installed: &mut Vec<InstalledModel>,
     effective_ngl: u32,
     effective_ctx: u32,
-    kv_cache_type: &str,
+    agentic_mode: bool,
     active_ctx_size: &Arc<AtomicU32>,
     active_is_strata: &Arc<AtomicBool>,
     active_has_vision: &Arc<AtomicBool>,
@@ -1547,23 +1724,26 @@ fn launch_selected_model(
                 .map(|s| s.to_ascii_lowercase().contains("8b"))
                 .unwrap_or(false);
 
-            let (llama_ngl, llama_ctx, llama_kv) = if is_compact_8b {
-                let ngl = if !matches!(profile.backend, hardware::AcceleratorBackend::Cpu)
-                    && profile.vram_mb.map(|mb| mb >= 2_500).unwrap_or(effective_ngl > 0)
-                {
-                    99
-                } else {
-                    effective_ngl
-                };
-            let ctx = match profile.vram_mb {
-                Some(mb) if mb <= 4_096 => 4096,
-                Some(mb) if mb >= 6_144 => cfg.ctx_size.clamp(8192, 16384),
-                _ => effective_ctx.min(8192),
-            };
-            (ngl, ctx, "q8_0")
-        } else {
-            (effective_ngl, effective_ctx, kv_cache_type)
-        };
+            let model_bytes = fs::metadata(&cfg.model_path).map(|m| m.len()).unwrap_or(0);
+            let mmproj_bytes = cfg
+                .mmproj_path
+                .as_ref()
+                .filter(|p| p.exists())
+                .and_then(|p| fs::metadata(p).ok())
+                .map(|m| m.len())
+                .unwrap_or(0);
+            let free_vram = hardware::probe_free_vram_mb(profile);
+            let (llama_ngl, llama_ctx, llama_kv) = resolve_llama_launch_params(
+                profile,
+                cfg.ctx_size,
+                effective_ngl,
+                effective_ctx,
+                is_compact_8b,
+                agentic_mode,
+                free_vram,
+                model_bytes,
+                mmproj_bytes,
+            );
 
             let has_mmproj = cfg
                 .mmproj_path
@@ -1576,9 +1756,11 @@ fn launch_selected_model(
             active_has_vision.store(has_mmproj, Ordering::Relaxed);
 
             println!(
-                "[LLM Supervisor] Spawning PrismML llama-server on {} (model: {:?}, ngl={}, ctx={}, kv={}, vision={})",
+                "[LLM Supervisor] Spawning PrismML llama-server on {} (model: {:?}, agentic={}, free_vram={:?}MiB -> ngl={}, ctx={}, kv={}, vision={})",
                 cfg.llm_addr(),
                 cfg.model_path,
+                agentic_mode,
+                free_vram,
                 llama_ngl,
                 llama_ctx,
                 llama_kv,
@@ -1661,20 +1843,29 @@ fn launch_selected_model(
             ensure_strata_companions(&cfg.model_path, llm_status, event_tx)?;
             let tok_dir = prepare_strata_tokenizer(cfg, &cfg.model_path)?;
 
-            let strata_ctx: u32 = if profile.vram_mb.map(|mb| mb >= 12_288).unwrap_or(false) {
-                8192
-            } else {
-                4096
-            };
-            active_ctx_size.store(strata_ctx, Ordering::Relaxed);
-            reset_token_calibration();
-            active_is_strata.store(true, Ordering::Relaxed);
-
             let pack_dir = cfg
                 .model_path
                 .parent()
                 .ok_or_else(|| "Invalid Strata model directory".to_string())?;
             let vision_path = pack_dir.join("Inkling-2-Mini-Vision.strata");
+            let model_bytes = fs::metadata(&cfg.model_path).map(|m| m.len()).unwrap_or(0);
+            let vision_bytes = if vision_path.exists() {
+                fs::metadata(&vision_path).map(|m| m.len()).unwrap_or(0)
+            } else {
+                0
+            };
+            let free_vram = hardware::probe_free_vram_mb(profile);
+            let (strata_ctx, strata_kv) = resolve_strata_launch_params(
+                profile,
+                agentic_mode,
+                free_vram,
+                model_bytes,
+                vision_bytes,
+            );
+            active_ctx_size.store(strata_ctx, Ordering::Relaxed);
+            reset_token_calibration();
+            active_is_strata.store(true, Ordering::Relaxed);
+
             active_has_vision.store(vision_path.exists(), Ordering::Relaxed);
             let mut engine_args: Vec<String> = vec![
                 "--native".to_string(),
@@ -1687,6 +1878,10 @@ fn launch_selected_model(
             engine_args.extend([
                 "--max-context".to_string(),
                 strata_ctx.to_string(),
+                "--kv".to_string(),
+                strata_kv.to_string(),
+                "--kv-offload".to_string(),
+                "auto".to_string(),
                 "--parallel".to_string(),
                 "1".to_string(),
             ]);
@@ -1724,10 +1919,13 @@ fn launch_selected_model(
             let _ = fs::create_dir_all(&strata_data_dir);
 
             println!(
-                "[LLM Supervisor] Spawning Strata Inkling HTTP server on {} (model: {:?}, ctx={})",
+                "[LLM Supervisor] Spawning Strata Inkling HTTP server on {} (model: {:?}, agentic={}, free_vram={:?}MiB -> ctx={}, kv={})",
                 cfg.llm_addr(),
                 cfg.model_path,
-                strata_ctx
+                agentic_mode,
+                free_vram,
+                strata_ctx,
+                strata_kv
             );
 
             let mut cmd = Command::new(&py_bin);
@@ -1815,14 +2013,13 @@ fn download_catalog_entry(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn switch_active_model(
+fn relaunch_current_model(
     cfg: &mut RuntimeConfig,
-    new_path: PathBuf,
     profile: &HardwareProfile,
     installed: &mut Vec<InstalledModel>,
     effective_ngl: u32,
     effective_ctx: u32,
-    kv_cache_type: &str,
+    agentic_mode: bool,
     active_ctx_size: &Arc<AtomicU32>,
     active_is_strata: &Arc<AtomicBool>,
     active_has_vision: &Arc<AtomicBool>,
@@ -1833,13 +2030,6 @@ fn switch_active_model(
     event_tx: &Sender<BackendEvent>,
 ) {
     let llm_addr = cfg.llm_addr();
-    if let Err(e) = cfg.save_active_model(&new_path) {
-        println!("[Config] Warning: could not persist active_model: {e}");
-    }
-    cfg.model_path = new_path;
-    cfg.mmproj_path = None;
-    *installed = models::scan_local_models(&cfg.models_dir);
-
     terminate_owned_child(llama_child, we_spawned_llama, "Inference server");
 
     // Wait briefly for port 8080 to release
@@ -1865,7 +2055,7 @@ fn switch_active_model(
         installed,
         effective_ngl,
         effective_ctx,
-        kv_cache_type,
+        agentic_mode,
         active_ctx_size,
         active_is_strata,
         active_has_vision,
@@ -1877,6 +2067,49 @@ fn switch_active_model(
     ) {
         update_llm_status(llm_status, event_tx, LlmStatus::Error(err));
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn switch_active_model(
+    cfg: &mut RuntimeConfig,
+    new_path: PathBuf,
+    profile: &HardwareProfile,
+    installed: &mut Vec<InstalledModel>,
+    effective_ngl: u32,
+    effective_ctx: u32,
+    agentic_mode: bool,
+    active_ctx_size: &Arc<AtomicU32>,
+    active_is_strata: &Arc<AtomicBool>,
+    active_has_vision: &Arc<AtomicBool>,
+    llama_child: &Arc<Mutex<Option<Child>>>,
+    we_spawned_llama: &Arc<AtomicBool>,
+    llm_status: &Arc<Mutex<LlmStatus>>,
+    last_server_stderr: &Arc<Mutex<Vec<String>>>,
+    event_tx: &Sender<BackendEvent>,
+) {
+    if let Err(e) = cfg.save_active_model(&new_path) {
+        println!("[Config] Warning: could not persist active_model: {e}");
+    }
+    cfg.model_path = new_path;
+    cfg.mmproj_path = None;
+    *installed = models::scan_local_models(&cfg.models_dir);
+
+    relaunch_current_model(
+        cfg,
+        profile,
+        installed,
+        effective_ngl,
+        effective_ctx,
+        agentic_mode,
+        active_ctx_size,
+        active_is_strata,
+        active_has_vision,
+        llama_child,
+        we_spawned_llama,
+        llm_status,
+        last_server_stderr,
+        event_tx,
+    );
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1892,6 +2125,7 @@ fn run_llama_supervisor(
     active_is_strata: Arc<AtomicBool>,
     active_has_vision: Arc<AtomicBool>,
     active_model_label: Arc<Mutex<String>>,
+    agentic_mode: Arc<AtomicBool>,
 ) {
     let llm_addr = cfg.llm_addr();
     let llm_base_url = cfg.llm_base_url();
@@ -1906,13 +2140,8 @@ fn run_llama_supervisor(
         (cfg.n_gpu_layers, cfg.ctx_size)
     };
     active_ctx_size.store(effective_ctx, Ordering::Relaxed);
-    let kv_cache_type = if profile.vram_mb.map(|m| m < 12_288).unwrap_or(false) {
-        "q8_0"
-    } else {
-        "f16"
-    };
     println!(
-        "[Hardware] OS={:?} Arch={:?} Backend={} GPU={:?} VRAM={:?}MiB -> ngl={}, ctx={}, kv={}",
+        "[Hardware] OS={:?} Arch={:?} Backend={} GPU={:?} VRAM={:?}MiB -> ngl={}, ctx={} (KV cache auto-tuned per launch)",
         profile.os,
         profile.arch,
         profile.backend.display_name(),
@@ -1920,7 +2149,6 @@ fn run_llama_supervisor(
         profile.vram_mb,
         effective_ngl,
         effective_ctx,
-        kv_cache_type
     );
 
     // 2. Scan local models & load initial catalog
@@ -1969,7 +2197,7 @@ fn run_llama_supervisor(
             &mut installed,
             effective_ngl,
             effective_ctx,
-            kv_cache_type,
+            agentic_mode.load(Ordering::Relaxed),
             &active_ctx_size,
             &active_is_strata,
             &active_has_vision,
@@ -2082,7 +2310,7 @@ fn run_llama_supervisor(
                                 &mut installed,
                                 effective_ngl,
                                 effective_ctx,
-                                kv_cache_type,
+                                agentic_mode.load(Ordering::Relaxed),
                                 &active_ctx_size,
                                 &active_is_strata,
                                 &active_has_vision,
@@ -2117,7 +2345,7 @@ fn run_llama_supervisor(
                                         &mut installed,
                                         effective_ngl,
                                         effective_ctx,
-                                        kv_cache_type,
+                                        agentic_mode.load(Ordering::Relaxed),
                                         &active_ctx_size,
                                         &active_is_strata,
                                         &active_has_vision,
@@ -2149,6 +2377,44 @@ fn run_llama_supervisor(
                                 &active_model_label,
                                 &event_tx,
                             );
+                        }
+                        LlmControl::SetAgenticMode(enabled) => {
+                            if enabled
+                                && we_spawned_llama.load(Ordering::SeqCst)
+                                && active_ctx_size.load(Ordering::Relaxed) < AGENTIC_MIN_CTX
+                            {
+                                println!(
+                                    "[LLM Supervisor] Agentic mode enabled -> reloading inference server with >=64k context and VRAM-adaptive KV cache..."
+                                );
+                                let _ = event_tx.send(BackendEvent::ToolLog(
+                                    "Reloading inference server for 64k Agentic context..."
+                                        .to_string(),
+                                ));
+                                relaunch_current_model(
+                                    &mut cfg,
+                                    &profile,
+                                    &mut installed,
+                                    effective_ngl,
+                                    effective_ctx,
+                                    true,
+                                    &active_ctx_size,
+                                    &active_is_strata,
+                                    &active_has_vision,
+                                    &llama_child,
+                                    &we_spawned_llama,
+                                    &llm_status,
+                                    &last_server_stderr,
+                                    &event_tx,
+                                );
+                                emit_models_snapshot(
+                                    &cfg,
+                                    &profile,
+                                    &installed,
+                                    &catalog,
+                                    &active_model_label,
+                                    &event_tx,
+                                );
+                            }
                         }
                     }
                 }
@@ -2454,6 +2720,19 @@ fn apply_overflow_calibration(
     }
 }
 
+fn sync_ctx_limit_from_overflow(active_ctx_size: &AtomicU32, ov: &ContextOverflow) {
+    if let Some(server_ctx) = ov.ctx {
+        if server_ctx >= 2048 {
+            let prev = active_ctx_size.fetch_min(server_ctx as u32, Ordering::Relaxed);
+            if prev > server_ctx as u32 {
+                println!(
+                    "[LLM] Synced context ceiling from overflow error: {prev} -> {server_ctx}"
+                );
+            }
+        }
+    }
+}
+
 fn text_only_user_message(user_text: &str, note: &str) -> serde_json::Value {
     serde_json::json!({
         "role": "user",
@@ -2622,6 +2901,41 @@ fn force_compact_working_messages(
     ];
 }
 
+fn clip_str_head_tail(s: &str, max_chars: usize, notice: &str) -> String {
+    let total_chars = s.chars().count();
+    if total_chars <= max_chars {
+        return s.to_string();
+    }
+    let head_chars = (max_chars.saturating_mul(65)) / 100;
+    let tail_chars = max_chars.saturating_sub(head_chars);
+    let head_end = s
+        .char_indices()
+        .nth(head_chars)
+        .map(|(i, _)| i)
+        .unwrap_or(s.len());
+    let tail_start = if tail_chars == 0 {
+        s.len()
+    } else {
+        s.char_indices()
+            .nth(total_chars.saturating_sub(tail_chars))
+            .map(|(i, _)| i)
+            .unwrap_or(0)
+    };
+    if tail_start <= head_end {
+        return s.to_string();
+    }
+    format!("{}{}{}", &s[..head_end], notice, &s[tail_start..])
+}
+
+fn truncate_tool_output_for_ctx(output: &str, ctx_limit: usize) -> String {
+    let max_chars = ((ctx_limit.saturating_mul(3)) / 4).clamp(2_000, 32_000);
+    clip_str_head_tail(
+        output,
+        max_chars,
+        "\n...[output clipped to fit active context window]...\n",
+    )
+}
+
 fn compact_working_messages_if_needed(
     working_messages: &mut Vec<serde_json::Value>,
     base_user_msg: &serde_json::Value,
@@ -2629,42 +2943,91 @@ fn compact_working_messages_if_needed(
     ctx_limit: usize,
     estimate_fn: impl Fn(&[serde_json::Value]) -> usize,
 ) -> bool {
-    let threshold = (ctx_limit.saturating_mul(65)) / 100;
-    if working_messages.len() <= 6 || estimate_fn(working_messages) <= threshold {
+    let target_budget = (ctx_limit.saturating_mul(65)) / 100;
+    let current_est = estimate_fn(working_messages);
+    if working_messages.len() <= 2 || current_est <= target_budget {
         return false;
     }
 
     let n = working_messages.len();
-    let candidate = n.saturating_sub(4).max(3);
-    let chosen_tail = (candidate..n)
-        .find(|&idx| {
+    let progress_note = build_compaction_progress_note(executed_tool_logs);
+    let pinned_header = vec![
+        working_messages[0].clone(),
+        append_progress_to_user_message(base_user_msg, &progress_note),
+    ];
+
+    // 1. Slide window forward across assistant-turn boundaries (keeping as many recent turns as fit)
+    let turn_starts: Vec<usize> = (3..n)
+        .filter(|&idx| {
             working_messages[idx]
                 .get("role")
                 .and_then(|r| r.as_str())
                 == Some("assistant")
         })
-        .or_else(|| {
-            (3..candidate).rev().take(4).find(|&idx| {
-                working_messages[idx]
-                    .get("role")
-                    .and_then(|r| r.as_str())
-                    == Some("assistant")
-            })
-        })
-        .unwrap_or(n);
+        .collect();
 
-    let progress_note = build_compaction_progress_note(executed_tool_logs);
-
-    let mut rebuilt = Vec::with_capacity(2 + n.saturating_sub(chosen_tail));
-    rebuilt.push(working_messages[0].clone());
-    rebuilt.push(append_progress_to_user_message(base_user_msg, &progress_note));
-    rebuilt.extend(working_messages[chosen_tail..].iter().cloned());
-
-    if rebuilt.len() >= n && estimate_fn(&rebuilt) >= estimate_fn(working_messages) {
-        return false;
+    for &tail_start in &turn_starts {
+        let mut candidate = Vec::with_capacity(pinned_header.len() + n.saturating_sub(tail_start));
+        candidate.extend(pinned_header.iter().cloned());
+        candidate.extend(working_messages[tail_start..].iter().cloned());
+        if estimate_fn(&candidate) <= target_budget {
+            *working_messages = candidate;
+            return true;
+        }
     }
-    *working_messages = rebuilt;
-    true
+
+    // 2. Single-turn oversized tool output fallback: clip only `tool` role outputs in the latest turn
+    if let Some(last_asst_idx) = (2..n).rev().find(|&idx| {
+        working_messages[idx]
+            .get("role")
+            .and_then(|r| r.as_str())
+            == Some("assistant")
+    }) {
+        let mut tail_msgs: Vec<serde_json::Value> = working_messages[last_asst_idx..].to_vec();
+        let tool_indices: Vec<usize> = tail_msgs
+            .iter()
+            .enumerate()
+            .filter_map(|(i, m)| {
+                if m.get("role").and_then(|r| r.as_str()) == Some("tool") {
+                    Some(i)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        if !tool_indices.is_empty() {
+            let mut non_tool_prefix = pinned_header.clone();
+            non_tool_prefix.push(tail_msgs[0].clone());
+            let non_tool_tokens = estimate_fn(&non_tool_prefix);
+            let remaining_tokens = target_budget.saturating_sub(non_tool_tokens);
+            let per_tool_chars = ((remaining_tokens * 2) / tool_indices.len()).max(512);
+            for idx in tool_indices {
+                if let Some(serde_json::Value::String(content)) = tail_msgs[idx].get("content") {
+                    let clipped = clip_str_head_tail(
+                        content,
+                        per_tool_chars,
+                        "\n...[tool output trimmed by sliding context window]...\n",
+                    );
+                    tail_msgs[idx]["content"] = serde_json::Value::String(clipped);
+                }
+            }
+            let mut candidate = Vec::with_capacity(pinned_header.len() + tail_msgs.len());
+            candidate.extend(pinned_header.iter().cloned());
+            candidate.extend(tail_msgs);
+            if estimate_fn(&candidate) <= target_budget || estimate_fn(&candidate) < current_est {
+                *working_messages = candidate;
+                return true;
+            }
+        }
+    }
+
+    // 3. Final fallback: keep pinned system + base user with progress summary
+    if pinned_header.len() < n || estimate_fn(&pinned_header) < current_est {
+        *working_messages = pinned_header;
+        return true;
+    }
+
+    false
 }
 
 fn push_user_nudge_with_alternation(
@@ -2711,6 +3074,52 @@ fn compute_think_budget(max_tokens: u32) -> u32 {
         .min(max_tokens.saturating_sub(64));
     let max_think = max_tokens.saturating_sub(reserve_for_output).max(64);
     (max_tokens / 4).clamp(256, 2048).min(max_think)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DuplicateAction {
+    Allow,
+    BlockOnce,
+    StopLoop,
+}
+
+#[derive(Default)]
+struct DuplicateToolTracker {
+    counts: std::collections::HashMap<(String, String), usize>,
+}
+
+impl DuplicateToolTracker {
+    fn normalize_key(name: &str, args: &serde_json::Value) -> (String, String) {
+        if name == "run_command" {
+            let cmd = tool_calling::first_str_arg(args, &["command", "cmd"])
+                .map(str::trim)
+                .unwrap_or("");
+            return (name.to_string(), cmd.to_string());
+        }
+        (name.to_string(), args.to_string())
+    }
+
+    fn is_non_mutating(name: &str) -> bool {
+        matches!(name, "run_command" | "list_files" | "read_file")
+    }
+
+    fn record_call(&mut self, name: &str, args: &serde_json::Value) -> DuplicateAction {
+        if !Self::is_non_mutating(name) {
+            return DuplicateAction::Allow;
+        }
+        let key = Self::normalize_key(name, args);
+        let entry = self.counts.entry(key).or_insert(0);
+        *entry += 1;
+        match *entry {
+            1 => DuplicateAction::Allow,
+            2 => DuplicateAction::BlockOnce,
+            _ => DuplicateAction::StopLoop,
+        }
+    }
+
+    fn on_workspace_mutated(&mut self) {
+        self.counts.clear();
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2764,6 +3173,7 @@ fn build_completion_payload(
             ThinkingConfig::Effort(effort) => {
                 obj.insert("enable_thinking".to_string(), serde_json::json!(true));
                 obj.insert("reasoning_effort".to_string(), serde_json::json!(effort));
+                obj.insert("presence_penalty".to_string(), serde_json::json!(0.15));
                 if !is_strata {
                     let think_budget = compute_think_budget(max_tokens);
                     obj.insert(
@@ -2787,6 +3197,7 @@ fn build_completion_payload(
             }
             ThinkingConfig::EnabledDefault => {
                 obj.insert("enable_thinking".to_string(), serde_json::json!(true));
+                obj.insert("presence_penalty".to_string(), serde_json::json!(0.15));
                 if !is_strata {
                     let think_budget = compute_think_budget(max_tokens);
                     obj.insert(
@@ -2963,31 +3374,39 @@ fn execute_llm_chat(
         )
     };
 
-    let ctx_limit = (active_ctx_size.load(Ordering::Relaxed).max(2048)) as usize;
-    let max_cap = if is_agentic {
-        if is_strata {
-            cfg_max_tokens.max(4096)
+    let live_ctx_limit = || (active_ctx_size.load(Ordering::Relaxed).max(2048)) as usize;
+    let live_reply_cap = |cur_ctx: usize| -> u32 {
+        let max_cap = if is_agentic {
+            if is_strata {
+                cfg_max_tokens.max(4096)
+            } else {
+                cur_ctx as u32
+            }
+        } else if is_strata {
+            cfg_max_tokens.min(1024)
         } else {
-            ctx_limit as u32
-        }
-    } else if is_strata {
-        cfg_max_tokens.min(1024)
-    } else {
-        cfg_max_tokens
+            cfg_max_tokens
+        };
+        max_cap.min((cur_ctx / 2) as u32).max(256)
     };
-    let reply_tokens = max_cap.min((ctx_limit / 2) as u32).max(256);
 
     let estimate_turn_tokens = |msgs: &[serde_json::Value]| -> usize {
         let msg_toks: usize = msgs.iter().map(estimate_message_tokens).sum();
         msg_toks + tool_reserve + 256
     };
     let compute_reply_tokens = |msgs: &[serde_json::Value]| -> u32 {
+        let cur_ctx = live_ctx_limit();
         if is_agentic {
             let used = estimate_turn_tokens(msgs);
-            let avail = ctx_limit.saturating_sub(used);
+            let avail = cur_ctx.saturating_sub(used);
+            let max_cap = if is_strata {
+                cfg_max_tokens.max(4096)
+            } else {
+                cur_ctx as u32
+            };
             (max_cap as usize).min(avail).max(512) as u32
         } else {
-            reply_tokens
+            live_reply_cap(cur_ctx)
         }
     };
 
@@ -3009,14 +3428,16 @@ fn execute_llm_chat(
             full_system.push_str("\n\n");
             full_system.push_str(extra);
         }
+        let cur_ctx = live_ctx_limit();
+        let base_reply = live_reply_cap(cur_ctx);
         let reply_reserve = if is_agentic {
-            (reply_tokens as usize).min(ctx_limit / 4)
+            (base_reply as usize).min(cur_ctx / 4)
         } else {
-            reply_tokens as usize
+            base_reply as usize
         };
         let fixed_tokens =
             estimate_tokens(&full_system) + estimate_message_tokens(u_msg) + tool_reserve + 128;
-        let history_budget = ctx_limit.saturating_sub(reply_reserve + fixed_tokens);
+        let history_budget = cur_ctx.saturating_sub(reply_reserve + fixed_tokens);
         let trimmed_history = trim_history_to_budget(hist, history_budget);
         let trimmed_len = trimmed_history.len();
 
@@ -3060,6 +3481,7 @@ fn execute_llm_chat(
         if let Some(ov) = parse_context_overflow(body) {
             let est = estimate_turn_tokens(&working_messages);
             apply_overflow_calibration(&working_messages, &ov, est);
+            sync_ctx_limit_from_overflow(active_ctx_size, &ov);
             match attempt {
                 1 => {}
                 2 => {
@@ -3082,7 +3504,7 @@ fn execute_llm_chat(
                         println!(
                             "[LLM] Prompt exceeded context window; truncating user input and retrying."
                         );
-                        let allowed_tokens = ctx_limit.saturating_sub(
+                        let allowed_tokens = live_ctx_limit().saturating_sub(
                             estimate_tokens(system_prompt) + tool_reserve + 512 + 256,
                         );
                         let scale = TEXT_TOKEN_SCALE_PERMILLE
@@ -3196,6 +3618,7 @@ fn execute_llm_chat(
                 if let Some(ov) = parse_context_overflow(body) {
                     let est = estimate_turn_tokens(&working_messages);
                     apply_overflow_calibration(&working_messages, &ov, est);
+                    sync_ctx_limit_from_overflow(active_ctx_size, &ov);
                     match attempt {
                         1 => {}
                         2 => {
@@ -3216,7 +3639,7 @@ fn execute_llm_chat(
                                 println!(
                                     "[LLM] Retry exceeded context window; truncating user input and retrying."
                                 );
-                                let allowed_tokens = ctx_limit.saturating_sub(
+                                let allowed_tokens = live_ctx_limit().saturating_sub(
                                     estimate_tokens(system_prompt) + tool_reserve + 512 + 256,
                                 );
                                 let scale = TEXT_TOKEN_SCALE_PERMILLE
@@ -3294,6 +3717,9 @@ fn execute_llm_chat(
         let mut length_retries = 0usize;
         let mut unfinished_nudges = 0usize;
         let mut overflow_recoveries = 0usize;
+        let mut last_error_sig: Option<(String, String, String)> = None;
+        let mut identical_error_repeats = 0usize;
+        let mut dup_tracker = DuplicateToolTracker::default();
         for _round in 0..MAX_AGENTIC_TOOL_ROUNDS {
             if cancel_requested.load(Ordering::Relaxed) {
                 break;
@@ -3304,6 +3730,7 @@ fn execute_llm_chat(
                         overflow_recoveries += 1;
                         let est = estimate_turn_tokens(&working_messages);
                         apply_overflow_calibration(&working_messages, &ov, est);
+                        sync_ctx_limit_from_overflow(active_ctx_size, &ov);
                         force_compact_working_messages(
                             &mut working_messages,
                             &user_msg,
@@ -3369,7 +3796,7 @@ fn execute_llm_chat(
                         &mut working_messages,
                         &user_msg,
                         &executed_tool_logs,
-                        ctx_limit,
+                        live_ctx_limit(),
                         estimate_turn_tokens,
                     ) {
                         let _ = event_tx.send(BackendEvent::ToolLog(
@@ -3429,7 +3856,7 @@ fn execute_llm_chat(
                         &mut working_messages,
                         &user_msg,
                         &executed_tool_logs,
-                        ctx_limit,
+                        live_ctx_limit(),
                         estimate_turn_tokens,
                     ) {
                         let _ = event_tx.send(BackendEvent::ToolLog(
@@ -3472,7 +3899,7 @@ fn execute_llm_chat(
                     &mut working_messages,
                     &user_msg,
                     &executed_tool_logs,
-                    ctx_limit,
+                    live_ctx_limit(),
                     estimate_turn_tokens,
                 ) {
                     let _ = event_tx.send(BackendEvent::ToolLog(
@@ -3492,6 +3919,7 @@ fn execute_llm_chat(
                     &calls,
                 ));
 
+                let mut stop_for_duplicate_loop = false;
                 for call in &calls {
                     if cancel_requested.load(Ordering::Relaxed) {
                         break;
@@ -3499,12 +3927,56 @@ fn execute_llm_chat(
                     let _ = event_tx.send(BackendEvent::ToolLog(
                         tool_calling::summarize_call_for_log(call),
                     ));
+                    match dup_tracker.record_call(&call.name, &call.arguments) {
+                        DuplicateAction::BlockOnce => {
+                            let msg = "Skipped duplicate tool call (no file changes since last run).";
+                            let _ = event_tx.send(BackendEvent::ToolLog(msg.to_string()));
+                            working_messages.push(tool_calling::build_tool_result_message(
+                                call,
+                                "Duplicate call blocked: you already ran this exact call with no file changes since. Do NOT call it again—move to the next step or provide your final answer.",
+                            ));
+                            continue;
+                        }
+                        DuplicateAction::StopLoop => {
+                            stop_for_duplicate_loop = true;
+                            working_messages.push(tool_calling::build_tool_result_message(
+                                call,
+                                "Duplicate tool call loop stopped. Summarize what was completed without calling more tools.",
+                            ));
+                            continue;
+                        }
+                        DuplicateAction::Allow => {}
+                    }
                     let report = agentic_runtime.execute_tool_call(call, event_tx);
+                    let is_err = report.tool_output.contains("\"status\":\"error\"")
+                        || (report.summary_log.starts_with("Tool '")
+                            && report.summary_log.contains("' error:"));
+                    if is_err {
+                        let sig = (
+                            call.name.clone(),
+                            call.arguments.to_string(),
+                            report.tool_output.clone(),
+                        );
+                        if last_error_sig.as_ref() == Some(&sig) {
+                            identical_error_repeats += 1;
+                        } else {
+                            last_error_sig = Some(sig);
+                            identical_error_repeats = 1;
+                        }
+                    } else {
+                        last_error_sig = None;
+                        identical_error_repeats = 0;
+                        if matches!(call.name.as_str(), "write_file" | "edit_file" | "delete_file") {
+                            dup_tracker.on_workspace_mutated();
+                        }
+                    }
                     executed_tool_logs.push(report.summary_log.clone());
                     let _ = event_tx.send(BackendEvent::ToolLog(report.summary_log));
+                    let clipped_output =
+                        truncate_tool_output_for_ctx(&report.tool_output, live_ctx_limit());
                     working_messages.push(tool_calling::build_tool_result_message(
                         call,
-                        &report.tool_output,
+                        &clipped_output,
                     ));
                 }
 
@@ -3512,11 +3984,57 @@ fn execute_llm_chat(
                     break;
                 }
 
+                if stop_for_duplicate_loop {
+                    let _ = event_tx.send(BackendEvent::ToolLog(
+                        "Stopped repeated duplicate tool call loop.".to_string(),
+                    ));
+                    push_user_nudge_with_alternation(
+                        &mut working_messages,
+                        "(duplicate tool call loop stopped)",
+                        "Stop repeating duplicate tool calls. All checks already ran—provide your final summary now without calling tools.",
+                    );
+                    gen_started = Instant::now();
+                    result = send_completion_for_mode(
+                        &chat_url,
+                        &model_name,
+                        &working_messages,
+                        compute_reply_tokens(&working_messages),
+                        is_agentic,
+                        is_strata,
+                        true,
+                        None,
+                    );
+                    break;
+                }
+
+                if identical_error_repeats >= 3 {
+                    let _ = event_tx.send(BackendEvent::ToolLog(
+                        "Stopped repeated identical failing tool call loop.".to_string(),
+                    ));
+                    push_user_nudge_with_alternation(
+                        &mut working_messages,
+                        "(repeated failing tool call stopped)",
+                        "Stop repeating the identical failing tool call. Summarize what happened and what could not be completed.",
+                    );
+                    gen_started = Instant::now();
+                    result = send_completion_for_mode(
+                        &chat_url,
+                        &model_name,
+                        &working_messages,
+                        compute_reply_tokens(&working_messages),
+                        is_agentic,
+                        is_strata,
+                        true,
+                        None,
+                    );
+                    break;
+                }
+
                 if compact_working_messages_if_needed(
                     &mut working_messages,
                     &user_msg,
                     &executed_tool_logs,
-                    ctx_limit,
+                    live_ctx_limit(),
                     estimate_turn_tokens,
                 ) {
                     let _ = event_tx.send(BackendEvent::ToolLog(
@@ -3549,7 +4067,7 @@ fn execute_llm_chat(
                     &mut working_messages,
                     &user_msg,
                     &executed_tool_logs,
-                    ctx_limit,
+                    live_ctx_limit(),
                     estimate_turn_tokens,
                 );
                 push_user_nudge_with_alternation(
@@ -3557,6 +4075,44 @@ fn execute_llm_chat(
                     "(tool round limit reached)",
                     "Tool round limit reached. Stop calling tools now and provide a clear summary of all files created and any remaining work.",
                 );
+                gen_started = Instant::now();
+                result = send_completion_for_mode(
+                    &chat_url,
+                    &model_name,
+                    &working_messages,
+                    compute_reply_tokens(&working_messages),
+                    is_agentic,
+                    is_strata,
+                    true,
+                    None,
+                );
+            }
+        }
+
+        if let Err(CompletionError::Status(400, ref body)) = result {
+            if let Some(ov) = parse_context_overflow(body) {
+                let est = estimate_turn_tokens(&working_messages);
+                apply_overflow_calibration(&working_messages, &ov, est);
+                sync_ctx_limit_from_overflow(active_ctx_size, &ov);
+                force_compact_working_messages(
+                    &mut working_messages,
+                    &user_msg,
+                    &executed_tool_logs,
+                );
+                if messages_contain_image(std::slice::from_ref(&user_msg)) {
+                    user_msg = text_only_user_message(
+                        user_text,
+                        "[Screenshot omitted: it did not fit in the model's context window.]",
+                    );
+                    force_compact_working_messages(
+                        &mut working_messages,
+                        &user_msg,
+                        &executed_tool_logs,
+                    );
+                }
+                let _ = event_tx.send(BackendEvent::ToolLog(
+                    "Context window full; compacted steps and retrying summary...".to_string(),
+                ));
                 gen_started = Instant::now();
                 result = send_completion_for_mode(
                     &chat_url,
@@ -3675,7 +4231,7 @@ fn execute_llm_chat(
         }
         Err(CompletionError::Status(400, body)) => {
             let detail = if let Some(ov) = parse_context_overflow(&body) {
-                let ctx = ov.ctx.unwrap_or(ctx_limit);
+                let ctx = ov.ctx.unwrap_or_else(live_ctx_limit);
                 if let Some(prompt) = ov.prompt_tokens {
                     format!(
                         "This conversation no longer fits in the model's {ctx}-token context window (prompt: {prompt} tokens), even after trimming. Clear the chat (trash icon) and try again, or use a smaller request."
@@ -4076,6 +4632,119 @@ mod tests {
         assert!(!should_retry_thinking_fallback(&plain_err, false));
     }
 
+    #[test]
+    fn select_kv_cache_tiers_by_leftover_vram() {
+        // 27B hybrid-attention 64k KV cache: f16 ~4096 MB, q8_0 ~2170 MB, q4_0 ~1146 MB
+        assert_eq!(select_kv_cache_for_vram(Some(5_000), 65_536, false), "f16");
+        assert_eq!(select_kv_cache_for_vram(Some(2_500), 65_536, false), "q8_0");
+        assert_eq!(select_kv_cache_for_vram(Some(1_300), 65_536, false), "q4_0");
+        assert_eq!(select_kv_cache_for_vram(Some(300), 65_536, false), "q4_0");
+        assert_eq!(select_kv_cache_for_vram(None, 65_536, false), "q4_0");
+        assert_eq!(select_kv_cache_for_vram(None, 8_192, false), "q8_0");
+    }
+
+    #[test]
+    fn agentic_launch_forces_at_least_64k_and_adapts_kv_and_ngl() {
+        let model_27b = 7_318u64 * 1024 * 1024;
+        let mmproj_bytes = 600u64 * 1024 * 1024;
+        let model_8b = 4_500u64 * 1024 * 1024;
+
+        let make_profile = |vram_mb: u64, ngl: u32, ctx: u32| HardwareProfile {
+            os: TargetOs::Windows,
+            arch: TargetArch::X64,
+            backend: hardware::AcceleratorBackend::Cuda {
+                major: 12,
+                minor: 4,
+            },
+            gpu_name: Some("Test GPU".to_string()),
+            vram_mb: Some(vram_mb),
+            recommended_ngl: ngl,
+            recommended_ctx: ctx,
+        };
+
+        // Normal mode preserves normal context
+        let prof_24g = make_profile(24_576, 99, 16_384);
+        let (ngl_norm, ctx_norm, _) = resolve_llama_launch_params(
+            &prof_24g,
+            16_384,
+            99,
+            16_384,
+            false,
+            false,
+            Some(22_000),
+            model_27b,
+            mmproj_bytes,
+        );
+        assert_eq!(ngl_norm, 99);
+        assert_eq!(ctx_norm, 16_384);
+
+        // 24 GB GPU in Agentic mode: >=64k ctx, f16 KV cache, full GPU offload
+        let (ngl_24g, ctx_24g, kv_24g) = resolve_llama_launch_params(
+            &prof_24g,
+            16_384,
+            99,
+            16_384,
+            false,
+            true,
+            Some(22_000),
+            model_27b,
+            mmproj_bytes,
+        );
+        assert_eq!(ngl_24g, 99);
+        assert!(ctx_24g >= 65_536);
+        assert_eq!(kv_24g, "f16");
+
+        // 12 GB GPU in Agentic mode: >=64k ctx, q8_0 KV cache
+        let prof_12g = make_profile(12_288, 99, 16_384);
+        let (ngl_12g, ctx_12g, kv_12g) = resolve_llama_launch_params(
+            &prof_12g,
+            16_384,
+            99,
+            16_384,
+            false,
+            true,
+            Some(11_500),
+            model_27b,
+            mmproj_bytes,
+        );
+        assert_eq!(ngl_12g, 99);
+        assert!(ctx_12g >= 65_536);
+        assert_eq!(kv_12g, "q8_0");
+
+        // 8 GB GPU with 27B in Agentic mode: >=64k ctx, q4_0 KV cache, ngl safely reduced
+        let prof_8g = make_profile(8_192, 99, 8_192);
+        let (ngl_8g, ctx_8g, kv_8g) = resolve_llama_launch_params(
+            &prof_8g,
+            16_384,
+            99,
+            8_192,
+            false,
+            true,
+            Some(7_500),
+            model_27b,
+            mmproj_bytes,
+        );
+        assert!(ctx_8g >= 65_536);
+        assert_eq!(kv_8g, "q4_0");
+        assert!(ngl_8g < 99 && ngl_8g > 0, "expected safe partial ngl, got {ngl_8g}");
+
+        // 8B model in Agentic mode also enforces >=64k ctx and adapts KV cache
+        let (ngl_8b, ctx_8b, kv_8b) = resolve_llama_launch_params(
+            &prof_8g,
+            16_384,
+            99,
+            8_192,
+            true,
+            true,
+            Some(7_500),
+            model_8b,
+            0,
+        );
+        assert_eq!(ngl_8b, 99);
+        assert!(ctx_8b >= 65_536);
+        assert_eq!(kv_8b, "q4_0");
+    }
+
     fn run_live_agentic_prompt_in_workspace(
         workspace_dir: &Path,
         use_custom_workspace: bool,
@@ -4384,6 +5053,195 @@ mod tests {
         if msgs.len() > 2 {
             assert_eq!(msgs[2]["role"], "assistant");
         }
+    }
+
+    #[test]
+    fn sliding_window_drops_oldest_turns_until_under_budget() {
+        let base_user = serde_json::json!({
+            "role": "user",
+            "content": "Polish styles.css and verify the website"
+        });
+        let big_css = "body { margin: 0; color: #fff; }\n".repeat(450);
+        let mut msgs = vec![
+            serde_json::json!({"role": "system", "content": "System prompt"}),
+            base_user.clone(),
+            serde_json::json!({
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "read_file", "arguments": r#"{"path":"styles.css"}"#}}]
+            }),
+            serde_json::json!({"role": "tool", "tool_call_id": "c1", "name": "read_file", "content": big_css.clone()}),
+            serde_json::json!({
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [{"id": "c2", "type": "function", "function": {"name": "read_file", "arguments": r#"{"path":"styles.css"}"#}}]
+            }),
+            serde_json::json!({"role": "tool", "tool_call_id": "c2", "name": "read_file", "content": big_css}),
+            serde_json::json!({
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [{"id": "c3", "type": "function", "function": {"name": "list_files", "arguments": "{}"}}]
+            }),
+            serde_json::json!({"role": "tool", "tool_call_id": "c3", "name": "list_files", "content": "index.html\nstyles.css"}),
+            serde_json::json!({
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [{"id": "c4", "type": "function", "function": {"name": "list_files", "arguments": "{}"}}]
+            }),
+            serde_json::json!({"role": "tool", "tool_call_id": "c4", "name": "list_files", "content": "verified"}),
+        ];
+        let logs = vec![
+            "Read styles.css".to_string(),
+            "Listed workspace".to_string(),
+        ];
+        let est = |m: &[serde_json::Value]| m.iter().map(estimate_message_tokens).sum::<usize>();
+        let ctx = 8192usize;
+        let budget = (ctx * 65) / 100;
+        assert!(est(&msgs) > budget);
+
+        assert!(compact_working_messages_if_needed(&mut msgs, &base_user, &logs, ctx, est));
+        assert!(
+            est(&msgs) <= budget,
+            "sliding window must shrink tokens ({}) below 65% budget ({budget})",
+            est(&msgs)
+        );
+        assert_eq!(msgs[0]["role"], "system");
+        assert_eq!(msgs[1]["role"], "user");
+        assert_eq!(msgs[2]["role"], "assistant");
+    }
+
+    #[test]
+    fn sliding_window_handles_oversized_single_tool_turn_even_with_few_messages() {
+        let base_user = serde_json::json!({
+            "role": "user",
+            "content": "Read styles.css"
+        });
+        let big_css = "/* css rule */\n".repeat(1200);
+        let original_args = r#"{"path":"styles.css"}"#;
+        let mut msgs = vec![
+            serde_json::json!({"role": "system", "content": "System prompt"}),
+            base_user.clone(),
+            serde_json::json!({
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "read_file", "arguments": original_args}}]
+            }),
+            serde_json::json!({"role": "tool", "tool_call_id": "c1", "name": "read_file", "content": big_css}),
+        ];
+        assert_eq!(msgs.len(), 4);
+        let logs = vec!["Read styles.css (18000 bytes)".to_string()];
+        let est = |m: &[serde_json::Value]| m.iter().map(estimate_message_tokens).sum::<usize>();
+        let ctx = 4096usize;
+        let budget = (ctx * 65) / 100;
+        assert!(est(&msgs) > budget);
+
+        assert!(compact_working_messages_if_needed(&mut msgs, &base_user, &logs, ctx, est));
+        assert!(
+            est(&msgs) <= budget,
+            "single oversized tool output must still compact below {budget}, got {}",
+            est(&msgs)
+        );
+        if msgs.len() > 2 {
+            assert_eq!(
+                msgs[2]["tool_calls"][0]["function"]["arguments"],
+                original_args,
+                "assistant tool_calls arguments must never be mutated"
+            );
+        }
+    }
+
+    #[test]
+    fn strata_agentic_launch_forces_64k_and_adapts_kv() {
+        let model_strata = 3_000u64 * 1024 * 1024;
+        let vision_strata = 600u64 * 1024 * 1024;
+
+        let cuda_prof = HardwareProfile {
+            os: TargetOs::Windows,
+            arch: TargetArch::X64,
+            backend: hardware::AcceleratorBackend::Cuda {
+                major: 12,
+                minor: 4,
+            },
+            gpu_name: Some("RTX GPU".to_string()),
+            vram_mb: Some(12_288),
+            recommended_ngl: 99,
+            recommended_ctx: 16_384,
+        };
+        let (ctx_norm, _) =
+            resolve_strata_launch_params(&cuda_prof, false, Some(10_000), model_strata, vision_strata);
+        assert_eq!(ctx_norm, 8192);
+
+        // Ample VRAM -> >=64k ctx + fp16 (~3072 MB KV)
+        let (ctx_hi, kv_hi) =
+            resolve_strata_launch_params(&cuda_prof, true, Some(9_000), model_strata, vision_strata);
+        assert!(ctx_hi >= 65_536);
+        assert_eq!(kv_hi, "fp16");
+
+        // Moderate VRAM -> >=64k ctx + fp8 (~1536 MB KV)
+        let (ctx_mid, kv_mid) =
+            resolve_strata_launch_params(&cuda_prof, true, Some(6_500), model_strata, vision_strata);
+        assert!(ctx_mid >= 65_536);
+        assert_eq!(kv_mid, "fp8");
+
+        // Tight NVIDIA VRAM -> >=64k ctx + k8v4
+        let (ctx_low, kv_low) =
+            resolve_strata_launch_params(&cuda_prof, true, Some(5_000), model_strata, vision_strata);
+        assert!(ctx_low >= 65_536);
+        assert_eq!(kv_low, "k8v4");
+
+        // Tight Metal/AMD VRAM never picks k8v4 (falls back to fp8)
+        let metal_prof = HardwareProfile {
+            os: TargetOs::MacOs,
+            arch: TargetArch::Arm64,
+            backend: hardware::AcceleratorBackend::Metal,
+            gpu_name: Some("Apple Silicon".to_string()),
+            vram_mb: Some(8_192),
+            recommended_ngl: 99,
+            recommended_ctx: 4_096,
+        };
+        let (ctx_mac, kv_mac) =
+            resolve_strata_launch_params(&metal_prof, true, Some(5_000), model_strata, vision_strata);
+        assert!(ctx_mac >= 65_536);
+        assert_eq!(kv_mac, "fp8");
+    }
+
+    #[test]
+    fn duplicate_tool_tracker_blocks_repeats_and_resets_after_file_mutation() {
+        let mut tracker = DuplicateToolTracker::default();
+        let cmd1 = serde_json::json!({"command": "node _check_three.cjs", "reason": "check syntax"});
+        let cmd1_diff_reason =
+            serde_json::json!({"command": " node _check_three.cjs ", "reason": "verify again"});
+
+        assert_eq!(
+            tracker.record_call("run_command", &cmd1),
+            DuplicateAction::Allow
+        );
+        assert_eq!(
+            tracker.record_call("run_command", &cmd1_diff_reason),
+            DuplicateAction::BlockOnce
+        );
+        assert_eq!(
+            tracker.record_call("run_command", &cmd1),
+            DuplicateAction::StopLoop
+        );
+
+        // Editing/writing a file clears duplicate tracking so re-running tests is allowed
+        tracker.on_workspace_mutated();
+        assert_eq!(
+            tracker.record_call("run_command", &cmd1),
+            DuplicateAction::Allow
+        );
+
+        // Mutating tools themselves are never blocked as read/test duplicates
+        let edit_args = serde_json::json!({"path": "a.js", "old_text": "1", "new_text": "2"});
+        assert_eq!(
+            tracker.record_call("edit_file", &edit_args),
+            DuplicateAction::Allow
+        );
+        assert_eq!(
+            tracker.record_call("edit_file", &edit_args),
+            DuplicateAction::Allow
+        );
     }
 
     #[test]

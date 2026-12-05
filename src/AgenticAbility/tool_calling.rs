@@ -229,6 +229,7 @@ fn parse_json_tool_call_body(body: &str, idx: usize) -> Option<ParsedToolCall> {
     }
     let (args, parse_error) = parse_arguments_value(
         val.get("arguments")
+            .or_else(|| val.get("args"))
             .or_else(|| val.get("parameters"))
             .or_else(|| val.get("function").and_then(|f| f.get("arguments"))),
     );
@@ -341,45 +342,39 @@ pub fn build_compact_assistant_tool_call_message(content: &str, calls: &[ParsedT
     })
 }
 
+/// Returns the first string argument matching any key in `keys`.
+pub fn first_str_arg<'a>(args: &'a Value, keys: &[&str]) -> Option<&'a str> {
+    keys.iter()
+        .find_map(|k| args.get(*k).and_then(|v| v.as_str()))
+}
+
 /// Formats a concise one-line summary of a tool call for chat logs without dumping large payloads.
 pub fn summarize_call_for_log(call: &ParsedToolCall) -> String {
     let raw = match call.name.as_str() {
         "write_file" => {
-            let path = call
-                .arguments
-                .get("path")
-                .and_then(|v| v.as_str())
-                .unwrap_or("?");
-            let bytes = call
-                .arguments
-                .get("content")
-                .and_then(|v| v.as_str())
-                .map(|s| s.len())
-                .unwrap_or(0);
+            let path =
+                first_str_arg(&call.arguments, &["path", "file_path", "filename", "file", "target"])
+                    .unwrap_or("?");
+            let bytes =
+                first_str_arg(&call.arguments, &["content", "text", "code", "contents", "body"])
+                    .map(|s| s.len())
+                    .unwrap_or(0);
             format!("Tool: write_file(path=\"{path}\", {bytes} bytes)")
         }
         "edit_file" => {
-            let path = call
-                .arguments
-                .get("path")
-                .and_then(|v| v.as_str())
-                .unwrap_or("?");
+            let path =
+                first_str_arg(&call.arguments, &["path", "file_path", "filename", "file", "target"])
+                    .unwrap_or("?");
             format!("Tool: edit_file(path=\"{path}\")")
         }
         "read_file" | "delete_file" | "list_files" => {
-            let path = call
-                .arguments
-                .get("path")
-                .and_then(|v| v.as_str())
-                .unwrap_or(".");
+            let path =
+                first_str_arg(&call.arguments, &["path", "file_path", "filename", "file", "target"])
+                    .unwrap_or(".");
             format!("Tool: {}(path=\"{path}\")", call.name)
         }
         "run_command" => {
-            let cmd = call
-                .arguments
-                .get("command")
-                .and_then(|v| v.as_str())
-                .unwrap_or("?");
+            let cmd = first_str_arg(&call.arguments, &["command", "cmd"]).unwrap_or("?");
             format!("Tool: run_command(\"{cmd}\")")
         }
         _ => format!("Tool: {}({})", call.name, call.arguments),
@@ -570,5 +565,21 @@ mod tests {
         let trunc_calls = extract_tool_calls(&truncated_param);
         assert_eq!(trunc_calls.len(), 1);
         assert!(trunc_calls[0].parse_error.is_some());
+    }
+
+    #[test]
+    fn parses_inkling_args_key_in_json_tool_call() {
+        let resp = serde_json::json!({
+            "choices": [{
+                "message": {
+                    "content": "<tool_call>{\"name\":\"write_file\",\"args\":{\"path\":\"notes.txt\",\"content\":\"hello\"}}</tool_call>"
+                }
+            }]
+        });
+        let calls = extract_tool_calls(&resp);
+        assert_eq!(calls.len(), 1);
+        assert!(calls[0].parse_error.is_none());
+        assert_eq!(calls[0].arguments["path"], "notes.txt");
+        assert_eq!(calls[0].arguments["content"], "hello");
     }
 }

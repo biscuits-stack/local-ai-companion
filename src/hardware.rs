@@ -184,6 +184,33 @@ fn probe_nvidia() -> Option<(u32, u32, Option<String>, Option<u64>)> {
     None
 }
 
+/// Queries currently available VRAM in MiB (or a conservative estimate when live query is unavailable).
+pub fn probe_free_vram_mb(profile: &HardwareProfile) -> Option<u64> {
+    match profile.backend {
+        AcceleratorBackend::Cpu => None,
+        AcceleratorBackend::Cuda { .. } => {
+            if let Some(csv) = run_hidden(
+                "nvidia-smi",
+                &[
+                    "--query-gpu=memory.free",
+                    "--format=csv,noheader,nounits",
+                ],
+            ) {
+                if let Some(first_line) = csv.lines().find(|l| !l.trim().is_empty()) {
+                    if let Ok(mb) = first_line.trim().parse::<u64>() {
+                        return Some(mb);
+                    }
+                }
+            }
+            profile.vram_mb.map(|mb| mb.saturating_sub(1024))
+        }
+        AcceleratorBackend::Metal => profile.vram_mb.map(|mb| mb.saturating_mul(70) / 100),
+        AcceleratorBackend::Rocm | AcceleratorBackend::Sycl | AcceleratorBackend::Vulkan => {
+            profile.vram_mb.map(|mb| mb.saturating_sub(1024))
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum GpuVendor {
     Amd,
